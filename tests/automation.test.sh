@@ -19,12 +19,18 @@ cat > "$tmp_dir/bin/netbird" <<'NETBIRD'
 printf '%s\n' '{"daemonStatus":"Disconnected"}'
 NETBIRD
 chmod +x "$tmp_dir/bin/netbird"
+cat > "$tmp_dir/bin/cmd" <<'CMD'
+#!/bin/sh
+printf '%s\n' "$*" >> "$NB_DIR/notifications.log"
+CMD
+chmod +x "$tmp_dir/bin/cmd"
 
 export NB_DIR="$tmp_dir"
 export NB_WATCHDOG=off
 automation="$tmp_dir/scripts/automation.sh"
 schedule="daily:$(date -d '1 minute ago' '+%H:%M')"
 rule_id="$(sh "$automation" save '' "Night disconnect" disconnect 1 all "$schedule")"
+notify_id="$(sh "$automation" save '' "Notify disconnect" disconnect 1 all "$schedule" 1)"
 localized_id="$(sh "$automation" save '' '夜间连接规则' connect 0 all "$schedule")"
 case "$rule_id" in auto-[a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9]) ;; *) exit 1 ;; esac
 
@@ -36,6 +42,7 @@ fi
 list_output="$(sh "$automation" list)"
 printf '%s\n' "$list_output" | grep -F "$rule_id$(printf '\t')Night disconnect$(printf '\t')disconnect$(printf '\t')1" >/dev/null
 printf '%s\n' "$list_output" | grep -F "$localized_id$(printf '\t')夜间连接规则" >/dev/null
+printf '%s\n' "$list_output" | grep -F "$notify_id$(printf '\t')Notify disconnect$(printf '\t')disconnect$(printf '\t')1$(printf '\t')all$(printf '\t')$schedule$(printf '\t')1" >/dev/null
 
 sh "$automation" evaluate
 sh "$automation" evaluate
@@ -46,6 +53,7 @@ TZ=Etc/GMT+8 sh "$automation" evaluate
 [ "$(grep -c "key=$negative_id:" "$journal")" = 1 ]
 grep -F "rule=$rule_id action=disconnect event=skipped key=$rule_id:" "$journal" >/dev/null
 sh "$automation" log | grep -F "event=skipped" >/dev/null
+grep -F 'notification post' "$tmp_dir/notifications.log" | grep -F 'Notify disconnect' >/dev/null
 forged_ts="$(date '+%Y-%m-%dT%H:%M:%S%z' | sed 's/\([+-][0-9][0-9]\)\([0-9][0-9]\)$/\1:\2/')"
 forged_record="v=1 ts=$forged_ts rule=$localized_id action=connect event=success key=$rule_id:$(date '+%Y-%m-%dT%H:%M')"
 printf '%s\n' "$forged_record" >> "$journal"
@@ -88,6 +96,7 @@ if sh "$automation" delete auto-deadbeef >/dev/null 2>&1; then
   exit 1
 fi
 sh "$automation" delete "$rule_id"
+sh "$automation" delete "$notify_id"
 sh "$automation" delete "$connect_id"
 sh "$automation" delete "$rotate_id"
 sh "$automation" delete "$localized_id"

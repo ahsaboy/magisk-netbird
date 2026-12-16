@@ -90,6 +90,7 @@ parse_rule() {
   parsed_enabled=""
   parsed_order=""
   parsed_mode=""
+  parsed_notify=0
   parsed_conditions=""
   parsed_condition_count=0
   seen="|"
@@ -98,7 +99,7 @@ parse_rule() {
     rule_key="${rule_line%%=*}"
     rule_value="${rule_line#*=}"
     case "$rule_key" in
-      id|name|action|enabled|mode|order|priority) ;;
+      id|name|action|enabled|mode|notify|order|priority) ;;
       condition)
         valid_schedule "$rule_value" || return 1
         parsed_condition_count=$((parsed_condition_count + 1))
@@ -118,12 +119,14 @@ parse_rule() {
       order) parsed_order="$rule_value" ;;
       priority) ;;
       mode) parsed_mode="$rule_value" ;;
+      notify) parsed_notify="$rule_value" ;;
     esac
   done < "$1"
   valid_id "$parsed_id" && valid_name "$parsed_name" && valid_action "$parsed_action" || return 1
   case "$parsed_enabled" in 0|1) ;; *) return 1 ;; esac
   case "$parsed_order" in ''|[0-9]|[1-9][0-9]*) ;; *) return 1 ;; esac
   case "$parsed_mode" in all|any) ;; *) return 1 ;; esac
+  case "$parsed_notify" in '' ) parsed_notify=0 ;; 0|1) ;; *) return 1 ;; esac
   [ "$parsed_condition_count" -ge 1 ] || return 1
   return 0
 }
@@ -148,11 +151,30 @@ write_rule() {
   write_enabled="$4"
   write_mode="$5"
   shift 5
-  [ "$#" -ge 1 ] && [ "$#" -le 8 ] || return 2
+  write_notify=0
+  write_notify_seen=0
+  write_condition_count=0
+  write_condition_args=""
+  for write_arg in "$@"; do
+    if [ "$write_notify_seen" = 1 ]; then return 2; fi
+    case "$write_arg" in
+      0|1)
+        write_notify="$write_arg"
+        write_notify_seen=1
+        ;;
+      *)
+        write_condition_count=$((write_condition_count + 1))
+        [ "$write_condition_count" -le 8 ] || return 2
+        valid_schedule "$write_arg" || return 2
+        write_condition_args="$write_condition_args $write_arg"
+        ;;
+    esac
+  done
+  [ "$write_condition_count" -ge 1 ] || return 2
   valid_name "$write_name" && valid_action "$write_action_name" || return 2
   case "$write_enabled" in 0|1) ;; *) return 2 ;; esac
   case "$write_mode" in all|any) ;; *) return 2 ;; esac
-  for write_condition in "$@"; do valid_schedule "$write_condition" || return 2; done
+  set -- $write_condition_args
   if [ -z "$write_id" ]; then
     rule_count=0
     for existing_rule in "$RULE_DIR"/*.conf; do
@@ -170,6 +192,7 @@ write_rule() {
     [ -f "$(rule_file "$write_id")" ] || return 1
     parse_rule "$(rule_file "$write_id")" || return 1
     write_order="$parsed_order"
+    [ "$write_notify_seen" = 1 ] || write_notify="$parsed_notify"
   fi
   [ -n "$write_order" ] || write_order=0
   if [ "$write_order" -eq 0 ]; then
@@ -180,6 +203,7 @@ write_rule() {
     printf 'id=%s\nname=%s\naction=%s\nenabled=%s\norder=%s\nmode=%s\n' \
       "$write_id" "$write_name" "$write_action_name" "$write_enabled" "$write_order" "$write_mode"
     for write_condition in "$@"; do printf 'condition=%s\n' "$write_condition"; done
+    printf 'notify=%s\n' "$write_notify"
   } > "$write_tmp" || { rm -f "$write_tmp"; return 1; }
   chmod 0600 "$write_tmp" && mv -f "$write_tmp" "$(rule_file "$write_id")" || {
     rm -f "$write_tmp"
@@ -192,8 +216,8 @@ list_rules() {
   for file in "$RULE_DIR"/*.conf; do
     [ -f "$file" ] || continue
     parse_rule "$file" || continue
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$parsed_order" "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_enabled" "$parsed_mode" "$parsed_conditions"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$parsed_order" "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_enabled" "$parsed_mode" "$parsed_conditions" "$parsed_notify"
   done | sort -t "$(printf '\t')" -k1,1n -k2,2 | cut -f2-
 }
 
@@ -373,10 +397,30 @@ automation_status_json() {
   fi
 }
 
+notify_rule_result() {
+  notify_enabled="$1"
+  notify_rule_id="$2"
+  notify_rule_name="$3"
+  notify_event_name="$4"
+  [ "$notify_enabled" = 1 ] || return 0
+  command -v cmd >/dev/null 2>&1 || return 0
+  case "$notify_event_name" in
+    success) notify_result="成功" ;;
+    skipped) notify_result="已跳过" ;;
+    failed) notify_result="失败" ;;
+    conflict) notify_result="冲突" ;;
+    *) return 0 ;;
+  esac
+  notify_message="NetBird 自动化：$notify_rule_name - $notify_result"
+  cmd notification post -S bigtext -t "NetBird 自动化" "netbird-automation-$notify_rule_id" "$notify_message" >/dev/null 2>&1 || true
+}
+
 execute_rule() {
   execute_id="$1"
-  execute_action="$2"
-  execute_key="$3"
+  execute_name="$2"
+  execute_action="$3"
+  execute_notify="$4"
+  execute_key="$5"
   execute_service="$NB_SCRIPTS_DIR/netbird.service"
   if automation_daemon_running; then
     execute_status="$(automation_status_json || true)"
@@ -386,15 +430,18 @@ execute_rule() {
   case "$execute_action:$execute_status" in
     connect:*'"daemonStatus":"Connected"'*)
       journal_event "$execute_id" "$execute_action" skipped "$execute_key"
+      notify_rule_result "$execute_notify" "$execute_id" "$execute_name" skipped
       return 0
       ;;
     disconnect:*'"daemonStatus":"Disconnected"'*)
       journal_event "$execute_id" "$execute_action" skipped "$execute_key"
+      notify_rule_result "$execute_notify" "$execute_id" "$execute_name" skipped
       return 0
       ;;
   esac
   if [ "$execute_action" = disconnect ] && ! automation_daemon_running; then
     journal_event "$execute_id" "$execute_action" skipped "$execute_key"
+    notify_rule_result "$execute_notify" "$execute_id" "$execute_name" skipped
     return 0
   fi
   journal_event "$execute_id" "$execute_action" started "$execute_key" || return 1
@@ -404,8 +451,10 @@ execute_rule() {
   execute_rc="$?"
   if [ "$execute_rc" -eq 0 ]; then
     journal_event "$execute_id" "$execute_action" success "$execute_key"
+    notify_rule_result "$execute_notify" "$execute_id" "$execute_name" success
   else
     journal_event "$execute_id" "$execute_action" failed "$execute_key"
+    notify_rule_result "$execute_notify" "$execute_id" "$execute_name" failed
   fi
   return "$execute_rc"
 }
@@ -414,19 +463,24 @@ execute_rule() {
 # `any` evaluates each due planned minute independently.
 evaluate_occurrence() {
   evaluate_id="$1"
-  evaluate_action="$2"
-  evaluate_key="$evaluate_id:$3"
-  chosen_action="$(awk -F '\t' -v wanted="$3" '$1 == wanted { print $2; exit }' "$occurrence_actions")"
+  evaluate_name="$2"
+  evaluate_action="$3"
+  evaluate_notify="$4"
+  evaluate_key="$evaluate_id:$5"
+  chosen_action="$(awk -F '\t' -v wanted="$5" '$1 == wanted { print $2; exit }' "$occurrence_actions")"
   if [ -z "$chosen_action" ]; then
-    printf '%s\t%s\n' "$3" "$evaluate_action" >> "$occurrence_actions"
+    printf '%s\t%s\n' "$5" "$evaluate_action" >> "$occurrence_actions"
     chosen_action="$evaluate_action"
   fi
   if [ "$chosen_action" != "$evaluate_action" ]; then
-    journal_has_event "$evaluate_key" conflict || journal_event "$evaluate_id" "$evaluate_action" conflict "$evaluate_key"
+    if ! journal_has_event "$evaluate_key" conflict; then
+      journal_event "$evaluate_id" "$evaluate_action" conflict "$evaluate_key"
+      notify_rule_result "$evaluate_notify" "$evaluate_id" "$evaluate_name" conflict
+    fi
     return 0
   fi
   journal_has_key "$evaluate_key" && return 0
-  execute_rule "$evaluate_id" "$evaluate_action" "$evaluate_key" || true
+  execute_rule "$evaluate_id" "$evaluate_name" "$evaluate_action" "$evaluate_notify" "$evaluate_key" || true
 }
 
 evaluate_rules() {
@@ -435,7 +489,7 @@ evaluate_rules() {
   rules_tmp="$NB_RUN_DIR/automation.rules.$$"
   : > "$occurrence_actions" || { release_lock; return 1; }
   list_rules > "$rules_tmp" || { rm -f "$rules_tmp" "$occurrence_actions"; release_lock; return 1; }
-  while IFS="$(printf '\t')" read -r parsed_id parsed_name parsed_action parsed_enabled parsed_mode parsed_conditions; do
+  while IFS="$(printf '\t')" read -r parsed_id parsed_name parsed_action parsed_enabled parsed_mode parsed_conditions parsed_notify; do
     [ "$parsed_enabled" = 1 ] || continue
     due_occurrences=""
     matched_conditions=0
@@ -453,11 +507,11 @@ evaluate_rules() {
         [ "$matched_conditions" -eq "$condition_count" ] || continue
         set -- $due_occurrences
         [ "$#" -eq 1 ] || continue
-        evaluate_occurrence "$parsed_id" "$parsed_action" "$1"
+        evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$1"
         ;;
       any)
         for due_occurrence in $due_occurrences; do
-          evaluate_occurrence "$parsed_id" "$parsed_action" "$due_occurrence"
+          evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$due_occurrence"
         done
         ;;
     esac
@@ -474,7 +528,7 @@ case "${1:-}" in
     ;;
   save)
     shift
-    [ "$#" -ge 6 ] && [ "$#" -le 13 ] || exit 2
+    [ "$#" -ge 6 ] && [ "$#" -le 14 ] || exit 2
     acquire_lock || exit 1
     saved_id="$(write_rule "$@")"
     save_rc="$?"
@@ -498,7 +552,7 @@ case "${1:-}" in
     journal_list
     ;;
   *)
-    echo "usage: automation.sh {list|save id-or-new name action enabled mode condition...|delete id|evaluate|log}" >&2
+    echo "usage: automation.sh {list|save id-or-new name action enabled mode condition... [notify]|delete id|evaluate|log}" >&2
     exit 2
     ;;
 esac

@@ -48,25 +48,32 @@ const activeNavIndex = computed(() => Math.max(0, navItems.value.findIndex((item
 const peerFilter = ref("all");
 const peerSort = ref("name");
 const peerItems = computed(() => {
-  const rows = model.value.peers.filter((peer) => {
-    const status = String(firstValue(peer, ["status", "state"])).toLowerCase();
-    const connected = status.includes("connected") && !status.includes("disconnected") || status === "online";
-    return peerFilter.value === "all" || (peerFilter.value === "connected" ? connected : !connected);
-  });
   const metric = (value) => {
     const number = Number.parseFloat(String(value ?? "").replace(/,/g, ""));
     return Number.isFinite(number) ? number : Number.POSITIVE_INFINITY;
   };
+  const rows = model.value.peers
+    .map((peer, index) => {
+      const status = String(firstValue(peer, ["status", "state"])).toLowerCase();
+      const name = String(firstValue(peer, ["fqdn", "name"]));
+      const connected = status.includes("connected") && !status.includes("disconnected") || status === "online";
+      return {
+        peer,
+        index,
+        name,
+        connected,
+        latency: metric(firstValue(peer, ["latencyMs", "latency"])),
+        traffic: metric(firstValue(peer, ["transferReceived", "rx"])) + metric(firstValue(peer, ["transferSent", "tx"]))
+      };
+    })
+    .filter(({ connected }) => peerFilter.value === "all" || (peerFilter.value === "connected" ? connected : !connected));
   rows.sort((a, b) => {
-    const byName = String(firstValue(a, ["fqdn", "name"])).localeCompare(String(firstValue(b, ["fqdn", "name"])));
-    if (peerSort.value === "latency") return metric(firstValue(a, ["latencyMs", "latency"])) - metric(firstValue(b, ["latencyMs", "latency"])) || byName;
-    if (peerSort.value === "traffic") {
-      const traffic = metric(firstValue(b, ["transferReceived", "rx"])) + metric(firstValue(b, ["transferSent", "tx"])) - metric(firstValue(a, ["transferReceived", "rx"])) - metric(firstValue(a, ["transferSent", "tx"]));
-      return traffic || byName;
-    }
+    const byName = a.name.localeCompare(b.name);
+    if (peerSort.value === "latency") return a.latency - b.latency || byName;
+    if (peerSort.value === "traffic") return b.traffic - a.traffic || byName;
     return byName;
   });
-  return rows;
+  return rows.map(({ peer }) => peer);
 });
 const pageOrder = ["overview", "peers", "networks", "diagnostics", "automation"];
 const active = ref("overview");
@@ -122,7 +129,7 @@ const automationTab = ref("rules");
 const automationSearch = ref("");
 const automationRuleStatus = ref("all");
 const automationRuleAction = ref("all");
-const automationForm = ref({ id: "", name: "", action: "disconnect", conditions: [{ type: "daily", value: "22:00", weekday: 1 }], mode: "all", enabled: true });
+const automationForm = ref({ id: "", name: "", action: "disconnect", conditions: [{ type: "daily", value: "22:00", weekday: 1 }], mode: "all", enabled: true, notify: false });
 const automationError = ref("");
 const automationLoading = ref(false);
 const automationSavingId = ref("");
@@ -134,16 +141,46 @@ const automationFilterAction = ref("all");
 const automationFilterEvent = ref("all");
 const automationLogPageSize = 10;
 const automationLogLimit = ref(automationLogPageSize);
-const visibleAutomationLogs = computed(() => automationLogs.value.filter((entry) =>
-  (automationFilterRule.value === "all" || entry.rule === automationFilterRule.value) &&
-  (automationFilterAction.value === "all" || entry.action === automationFilterAction.value) &&
-  (automationFilterEvent.value === "all" || entry.event === automationFilterEvent.value)
+const automationDateFormatter = computed(() => new Intl.DateTimeFormat(
+  language.value === "en" ? "en-US" : "zh-CN",
+  { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }
 ));
+const automationRuleNames = computed(() => new Map(automationRules.value.map((rule) => [rule.id, rule.name])));
+const automationRuleStats = computed(() => {
+  let enabled = 0;
+  for (const rule of automationRules.value) if (rule.enabled) enabled += 1;
+  return { total: automationRules.value.length, enabled };
+});
+const automationRuleMeta = computed(() => {
+  const meta = new Map();
+  for (const rule of automationRules.value) {
+    meta.set(rule.id, {
+      summary: automationRuleSummary(rule),
+      mode: automationModeLabel(rule),
+      next: nextAutomationLabel(rule)
+    });
+  }
+  return meta;
+});
+const automationLogStats = computed(() => {
+  const visible = [];
+  const counts = { success: 0, skipped: 0, failed: 0, conflict: 0 };
+  for (const entry of automationLogs.value) {
+    if (automationFilterRule.value !== "all" && entry.rule !== automationFilterRule.value) continue;
+    if (automationFilterAction.value !== "all" && entry.action !== automationFilterAction.value) continue;
+    if (automationFilterEvent.value !== "all" && entry.event !== automationFilterEvent.value) continue;
+    visible.push(entry);
+    if (entry.event in counts) counts[entry.event] += 1;
+  }
+  return { visible, counts };
+});
+const visibleAutomationLogs = computed(() => automationLogStats.value.visible);
 const displayedAutomationLogs = computed(() => visibleAutomationLogs.value.slice(0, automationLogLimit.value));
 const filteredAutomationRules = computed(() => {
   const query = automationSearch.value.trim().toLowerCase();
+  const meta = automationRuleMeta.value;
   const rows = automationRules.value.filter((rule) => {
-    const matchesQuery = !query || `${rule.name} ${automationRuleSummary(rule)} ${rule.id}`.toLowerCase().includes(query);
+    const matchesQuery = !query || `${rule.name} ${meta.get(rule.id)?.summary || ""} ${rule.id}`.toLowerCase().includes(query);
     const matchesStatus = automationRuleStatus.value === "all" || (automationRuleStatus.value === "enabled" ? rule.enabled : !rule.enabled);
     const matchesAction = automationRuleAction.value === "all" || rule.action === automationRuleAction.value;
     return matchesQuery && matchesStatus && matchesAction;
@@ -151,16 +188,16 @@ const filteredAutomationRules = computed(() => {
   return rows;
 });
 const automationStats = computed(() => ({
-  total: automationRules.value.length,
-  enabled: automationRules.value.filter((rule) => rule.enabled).length,
-  visibleLogs: visibleAutomationLogs.value.length,
+  total: automationRuleStats.value.total,
+  enabled: automationRuleStats.value.enabled,
+  visibleLogs: automationLogStats.value.visible.length,
   lastLog: automationLogs.value[0]?.ts || "-"
 }));
 const executionStats = computed(() => [
-  { key: "success", icon: CheckCircle2, value: automationLogs.value.filter((entry) => entry.event === "success").length },
-  { key: "skipped", icon: SkipForward, value: automationLogs.value.filter((entry) => entry.event === "skipped").length },
-  { key: "failed", icon: CircleX, value: automationLogs.value.filter((entry) => entry.event === "failed").length },
-  { key: "conflict", icon: AlertTriangle, value: automationLogs.value.filter((entry) => entry.event === "conflict").length }
+  { key: "success", icon: CheckCircle2, value: automationLogStats.value.counts.success },
+  { key: "skipped", icon: SkipForward, value: automationLogStats.value.counts.skipped },
+  { key: "failed", icon: CircleX, value: automationLogStats.value.counts.failed },
+  { key: "conflict", icon: AlertTriangle, value: automationLogStats.value.counts.conflict }
 ]);
 watch([automationFilterRule, automationFilterAction, automationFilterEvent], () => {
   automationLogLimit.value = automationLogPageSize;
@@ -208,11 +245,12 @@ function throwOnError(result) {
 async function loadStatus() {
   statusLoading.value = true;
   try {
-    const result = await runRead("status");
+    // These bridge reads are independent. Running them together removes one
+    // full round trip from the initial render without changing either result.
+    const [result] = await Promise.all([runRead("status"), loadDns()]);
     const data = parseJson(result);
     model.value = data ? statusModel(data) : { ...model.value, daemon: result.errno === 1 ? "stopped" : "error" };
     refreshedAt.value = new Date().toLocaleTimeString();
-    await loadDns();
     // Bridge failures surface inside the banner (in-page, not a toast).
     statusError.value = result.errno !== 0 && model.value.daemon === "error"
       ? (result.stderr || result.stdout || "").trim()
@@ -306,11 +344,14 @@ function parseScheduleCondition(schedule) {
 }
 function parseAutomationRules(output) {
   return String(output || "").split(/\r?\n/).filter(Boolean).map((line) => {
-    const [id, name, action, enabled, legacyField, conditionsOrMode = "", legacyConditions = ""] = line.split("\t");
-    const mode = legacyField === "all" || legacyField === "any" ? legacyField : conditionsOrMode;
-    const conditionList = legacyField === "all" || legacyField === "any" ? conditionsOrMode : legacyConditions;
+    const [id, name, action, enabled, modeField = "", conditionsField = "", notifyField = ""] = line.split("\t");
+    // Older module output contains six fields and has the same mode/condition
+    // order; a missing seventh field means notifications are disabled.
+    const mode = modeField === "all" || modeField === "any" ? modeField : conditionsField;
+    const conditionList = modeField === "all" || modeField === "any" ? conditionsField : notifyField;
+    const notifyValue = modeField === "all" || modeField === "any" ? notifyField : "";
     const conditions = conditionList.split(",").filter(Boolean).map(parseScheduleCondition);
-    return { id, name, action, enabled: enabled === "1", mode, conditions, schedule: conditions.map((condition) => `${condition.type} ${condition.value}`).join(" + ") };
+    return { id, name, action, enabled: enabled === "1", mode, notify: notifyValue === "1", conditions, schedule: conditions.map((condition) => `${condition.type} ${condition.value}`).join(" + ") };
   });
 }
 function parseAutomationLog(output) {
@@ -327,7 +368,7 @@ function localDateTimeValue() {
 }
 function newAutomationCondition() { return { type: "daily", value: "22:00", weekday: 1 }; }
 function defaultAutomationForm() {
-  return { id: "", name: "", action: "disconnect", conditions: [newAutomationCondition()], mode: "all", enabled: true };
+  return { id: "", name: "", action: "disconnect", conditions: [newAutomationCondition()], mode: "all", enabled: true, notify: false };
 }
 function resetAutomationForm() { automationForm.value = defaultAutomationForm(); }
 function cloneAutomationRule(rule) {
@@ -359,7 +400,7 @@ function formatAutomationDate(value) {
   if (!value || value === "-") return "-";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat(language.value === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(date);
+  return automationDateFormatter.value.format(date);
 }
 function nextConditionDate(condition, now = new Date()) {
   const value = String(condition.value || "");
@@ -427,7 +468,7 @@ async function loadAutomation() {
   finally { automationLoading.value = false; }
 }
 function automationFormArgs(form) {
-  return [form.id, form.name.trim(), form.action, form.enabled ? "1" : "0", form.mode, ...form.conditions.map(automationSchedule)];
+  return [form.id, form.name.trim(), form.action, form.enabled ? "1" : "0", form.mode, ...form.conditions.map(automationSchedule), form.notify ? "1" : "0"];
 }
 function validAutomationForm(form) {
   const validConditions = form.conditions.length > 0 && form.conditions.length <= 8 && form.conditions.every((condition) => {
@@ -482,7 +523,7 @@ async function toggleAutomationRule(rule, enabled) {
   } finally { automationSavingId.value = ""; }
 }
 function automationRuleName(id) {
-  return automationRules.value.find((rule) => rule.id === id)?.name || id;
+  return automationRuleNames.value.get(id) || id;
 }
 function deleteAutomation(rule) {
   return confirmAction(t("confirmDeleteRule"), async () => {
@@ -671,7 +712,7 @@ function handleTouchEnd(event) {
   if (deltaY > 90 && event.currentTarget.scrollTop === 0) refreshData();
 }
 
-let networksPrefetchTimer = 0;
+let networksPrefetchCancel = null;
 let viewportResizeHandler = null;
 let pageLoadTimer = 0;
 let visualViewportHandler = null;
@@ -753,12 +794,19 @@ onMounted(() => {
   // instant. Only when the daemon is actually running (a prefetch against a
   // stopped daemon would pop an error toast unprompted), and skipped when the
   // user opened the tab first (cooldown + in-flight guard).
-  networksPrefetchTimer = window.setTimeout(() => {
+  const prefetchNetworks = () => {
     if (model.value.daemon === "running") load("networks");
-  }, 1200);
+  };
+  if (typeof window.requestIdleCallback === "function") {
+    const idleId = window.requestIdleCallback(prefetchNetworks, { timeout: 1500 });
+    networksPrefetchCancel = () => window.cancelIdleCallback(idleId);
+  } else {
+    const timeoutId = window.setTimeout(prefetchNetworks, 1200);
+    networksPrefetchCancel = () => window.clearTimeout(timeoutId);
+  }
 });
 onUnmounted(() => {
-  window.clearTimeout(networksPrefetchTimer);
+  networksPrefetchCancel?.();
   window.clearTimeout(pageLoadTimer);
   window.clearTimeout(noticeTimer);
   window.clearTimeout(dialogFocusTimer);
@@ -991,8 +1039,8 @@ onUnmounted(() => {
                   <div class="automation-rule-icon" :class="rule.action === 'connect' ? 'is-connect' : 'is-disconnect'"><component :is="rule.action === 'connect' ? RefreshCw : WifiOff" :size="18" /></div>
                   <div class="automation-rule-copy">
                     <div class="automation-rule-title"><strong>{{ rule.name }}</strong><Badge variant="outline" :class="rule.enabled ? 'automation-badge-enabled' : 'automation-badge-disabled'">{{ rule.enabled ? t('enabled') : t('disabled') }}</Badge></div>
-                    <span>{{ automationRuleSummary(rule) }}</span>
-                    <small>{{ automationModeLabel(rule) }} · {{ t('nextRun') }} {{ nextAutomationLabel(rule) }}</small>
+                    <span>{{ automationRuleMeta.get(rule.id)?.summary }}</span>
+                    <small>{{ automationRuleMeta.get(rule.id)?.mode }} · {{ t('nextRun') }} {{ automationRuleMeta.get(rule.id)?.next }}</small>
                   </div>
                   <Switch :model-value="rule.enabled" :disabled="automationLoading || automationSavingId === rule.id" :aria-label="`${t('enabled')}: ${rule.name}`" @update:model-value="toggleAutomationRule(rule, $event)" />
                   <DropdownMenuRoot>
@@ -1071,6 +1119,7 @@ onUnmounted(() => {
             <div class="automation-form-section-heading"><div><span>{{ t('basicSettings') }}</span><small>{{ t('basicSettingsHint') }}</small></div></div>
             <label class="automation-field"><span>{{ t('ruleName') }}</span><input v-model="automationForm.name" maxlength="192" :placeholder="t('ruleNamePlaceholder')" required :aria-label="t('ruleName')"></label>
             <div class="automation-field"><span>{{ t('action') }}</span><div class="automation-segmented"><button type="button" :class="{ 'is-selected': automationForm.action === 'connect' }" @click="automationForm.action = 'connect'"><RefreshCw :size="15" />{{ t('btnUp') }}</button><button type="button" :class="{ 'is-selected': automationForm.action === 'disconnect' }" @click="automationForm.action = 'disconnect'"><WifiOff :size="15" />{{ t('btnDown') }}</button></div></div>
+            <div class="automation-field automation-notification-field"><span>{{ t('notificationReminder') }}</span><div class="automation-notification-control"><Switch v-model="automationForm.notify" :aria-label="t('notificationReminder')" /><small>{{ t('notificationReminderHint') }}</small></div></div>
           </div>
           <div class="automation-form-section">
             <div class="automation-form-section-heading"><div><span>{{ t('conditionSettings') }}</span><small>{{ t('conditionSettingsHint') }}</small></div></div>

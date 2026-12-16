@@ -188,6 +188,10 @@ button { touch-action: manipulation; }
 .empty-state { display: flex; min-height: 112px; align-items: center; justify-content: center; flex-direction: column; gap: 9px; color: var(--muted-foreground); text-align: center; }
 .empty-state p { max-width: 260px; margin: 0; font-size: 12px; line-height: 1.5; }
 .empty-icon { display: grid; width: 38px; height: 38px; place-items: center; border-radius: 14px; background: var(--secondary); color: var(--secondary-foreground); }
+.peer-row, .network-row, .automation-rule-item, .automation-log-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 82px;
+}
 .peer-row, .network-row { border-top: 1px solid var(--border); }
 .peer-row { padding: 9px 0; }
 .network-row { padding: 13px 0; }
@@ -468,6 +472,8 @@ button { touch-action: manipulation; }
 .automation-form-section-heading span { display: block; font-size: 12px; font-weight: 700; }
 .automation-form-section-heading small { display: block; margin-top: 3px; color: var(--muted-foreground); font-size: 10px; line-height: 1.45; }
 .automation-field { display: grid; min-width: 0; gap: 6px; color: var(--muted-foreground); font-size: 10px; font-weight: 650; }
+.automation-notification-control { display: flex; min-width: 0; align-items: center; gap: 9px; }
+.automation-notification-control small { color: var(--muted-foreground); font-size: 10px; font-weight: 400; line-height: 1.4; }
 .automation-field > input, .automation-field > select, .automation-condition-row input, .automation-condition-row select { width: 100%; min-width: 0; min-height: 40px; padding: 8px 10px; border: 1px solid var(--input); border-radius: 7px; outline: 0; background: var(--background); color: var(--foreground); font-size: 12px; }
 .automation-field > input:focus, .automation-field > select:focus, .automation-condition-row input:focus, .automation-condition-row select:focus { border-color: var(--ring); box-shadow: 0 0 0 2px color-mix(in oklab, var(--ring) 22%, transparent); }
 .automation-segmented { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 7px; background: var(--muted); }

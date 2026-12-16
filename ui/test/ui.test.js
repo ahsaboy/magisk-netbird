@@ -300,12 +300,15 @@ describe("mobile WebUI", () => {
     const form = document.body.querySelector('.automation-form');
     expect(form.textContent).not.toContain("执行设置");
     expect(form.querySelector('.automation-form-body')).toBeTruthy();
+    const notificationSwitch = document.body.querySelector('.automation-form .ui-switch');
+    expect(notificationSwitch).toBeTruthy();
+    expect(notificationSwitch.getAttribute("aria-checked")).toBe("false");
     form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushPromises();
-    expect(commands.some((command) => command.endsWith("webui automation-save '' 'Office schedule' 'disconnect' '1' 'all' 'daily:22:00'"))).toBe(true);
+    expect(commands.some((command) => command.endsWith("webui automation-save '' 'Office schedule' 'disconnect' '1' 'all' 'daily:22:00' '0'"))).toBe(true);
     expect(document.body.querySelector('.automation-form input[aria-label="规则 ID"]')).toBeNull();
     expect(document.body.querySelector('.automation-form input[aria-label="Priority"]')).toBeNull();
-    expect(document.body.querySelector('.automation-form .ui-switch')).toBeNull();
+    expect(document.body.querySelector('.automation-form')).toBeNull();
   });
 
   it("saves repeated schedule conditions with the selected matching mode", async () => {
@@ -315,6 +318,9 @@ describe("mobile WebUI", () => {
     const dialog = document.body.querySelector(".automation-sheet");
     const form = dialog.querySelector(".automation-form");
     const footer = dialog.querySelector(".automation-sheet-footer");
+    const notificationSwitch = dialog.querySelector('.automation-form .ui-switch');
+    notificationSwitch.click();
+    await nextTick();
     expect(footer).toBeTruthy();
     expect(form.contains(footer)).toBe(false);
     const nameInput = dialog.querySelector('.automation-form input[aria-label="规则名称"]');
@@ -337,7 +343,7 @@ describe("mobile WebUI", () => {
     await nextTick();
     dialog.querySelector(".automation-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushPromises();
-    expect(commands.some((command) => command.endsWith("webui automation-save '' 'Work hours' 'disconnect' '1' 'any' 'daily:22:00' 'weekly:5@06:30'"))).toBe(true);
+    expect(commands.some((command) => command.endsWith("webui automation-save '' 'Work hours' 'disconnect' '1' 'any' 'daily:22:00' 'weekly:5@06:30' '1'"))).toBe(true);
   });
 
   it("shows a persistent progress toast while a confirmed action is pending", async () => {
