@@ -41,10 +41,14 @@ releases omit it to keep updates small. The universal
 it is the asset used by KernelSU Modules and works on any supported
 architecture. Installers reuse an installed binary when it matches the pinned
 NetBird version and otherwise download that exact version with SHA-256
-verification (falling back to a mirror), so installing a code-only ZIP or the
-universal ZIP needs network access. Magisk-compatible managers can check for
-updates from the module's update information. The ACTION button needs Magisk
-v28+.
+verification; every source is checked against the checksums embedded in the
+package. The installer tries the official GitHub release first, then optional
+custom mirrors from `/data/adb/netbird/mirrors` (one prefix such as
+`https://your-mirror.example/` or a template containing `{url}` per line;
+`#` starts a comment), then built-in public mirrors. Installing a code-only ZIP
+or the universal ZIP therefore needs network access. Magisk-compatible managers
+can check for updates from the module's update information. The ACTION button
+needs Magisk v28+.
 
 ## Usage
 

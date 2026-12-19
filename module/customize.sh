@@ -88,6 +88,77 @@ installed_netbird_version() {
   return 1
 }
 
+# Public GitHub proxy prefixes tried when the official NetBird download fails.
+# Mirrors are untrusted transports: every archive is still verified against the
+# netbird/netbird_checksums.txt embedded in the module package.
+NETBIRD_MIRROR_PREFIXES="
+https://ghfast.top/
+https://gh-proxy.com/
+https://hk.gh-proxy.com/
+https://ghproxy.net/
+https://v4.gh-proxy.org/
+https://gh-proxy.net/
+https://moeyy.cn/gh-proxy/
+https://ghproxy.homeboyc.cn/
+"
+
+mirror_fetch() {
+  mirror_timeout="$1"
+  mirror_out="$2"
+  mirror_url="$3"
+  rm -f "$mirror_out"
+  if wget --no-check-certificate --timeout="$mirror_timeout" -qO "$mirror_out" "$mirror_url" 2>/dev/null && [ -s "$mirror_out" ]; then
+    return 0
+  fi
+  rm -f "$mirror_out"
+  return 1
+}
+
+# Uses globals from download_netbird: archive, expected_sha, extract_dir,
+# download_version.
+try_netbird_source() {
+  source_url="$1"
+  source_verified="$2"
+  ui_print "- Downloading $archive"
+  if [ "$source_verified" = 1 ]; then
+    if ! gh_fetch 60 "$NB_STAGE/$archive" "$source_url"; then
+      ui_print "! Download failed, trying next source"
+      rm -f "$NB_STAGE/$archive"
+      return 1
+    fi
+  else
+    if ! mirror_fetch 20 "$NB_STAGE/$archive" "$source_url"; then
+      ui_print "! Download failed, trying next source"
+      rm -f "$NB_STAGE/$archive"
+      return 1
+    fi
+  fi
+  if [ ! -s "$NB_STAGE/$archive" ]; then
+    ui_print "! Download failed, trying next source"
+    rm -f "$NB_STAGE/$archive"
+    return 1
+  fi
+  actual_sha="$(sha256sum "$NB_STAGE/$archive" | awk '{ print $1 }' | tr 'A-F' 'a-f')"
+  if [ "$actual_sha" != "$expected_sha" ]; then
+    ui_print "! SHA256 mismatch, trying next source"
+    rm -f "$NB_STAGE/$archive"
+    return 1
+  fi
+  rm -rf "$extract_dir"
+  mkdir -p "$extract_dir" || return 1
+  if tar -xzf "$NB_STAGE/$archive" -C "$extract_dir"; then
+    found="$(find "$extract_dir" -type f -name netbird | head -n 1)"
+    if [ -n "$found" ]; then
+      mv -f "$found" "$NB_STAGE/bin/netbird" || return 1
+      rm -rf "$extract_dir" "$NB_STAGE/$archive"
+      ui_print "- Downloaded NetBird $download_version"
+      return 0
+    fi
+  fi
+  rm -rf "$extract_dir" "$NB_STAGE/$archive"
+  return 1
+}
+
 download_netbird() {
   download_version="$1"
   valid_version "$download_version" || return 1
@@ -102,33 +173,43 @@ download_netbird() {
   }
   official_url="https://github.com/netbirdio/netbird/releases/download/v${download_version}/${archive}"
   extract_dir="$NB_STAGE/netbird-extract"
-  for download_url in \
-    "$official_url" \
-    "https://v4.gh-proxy.org/$official_url" \
-    "https://gh-proxy.com/$official_url"; do
-    ui_print "- Downloading $archive"
-    if ! gh_fetch 120 "$NB_STAGE/$archive" "$download_url"; then
-      ui_print "! Download failed, trying next source"
-      continue
-    fi
-    actual_sha="$(sha256sum "$NB_STAGE/$archive" | awk '{ print $1 }' | tr 'A-F' 'a-f')"
-    if [ "$actual_sha" != "$expected_sha" ]; then
-      ui_print "! SHA256 mismatch, trying next source"
-      rm -f "$NB_STAGE/$archive"
-      continue
-    fi
-    rm -rf "$extract_dir"
-    mkdir -p "$extract_dir" || return 1
-    if tar -xzf "$NB_STAGE/$archive" -C "$extract_dir"; then
-      found="$(find "$extract_dir" -type f -name netbird | head -n 1)"
-      if [ -n "$found" ]; then
-        mv -f "$found" "$NB_STAGE/bin/netbird" || return 1
-        rm -rf "$extract_dir" "$NB_STAGE/$archive"
-        ui_print "- Downloaded NetBird $download_version"
+
+  if try_netbird_source "$official_url" 1; then
+    return 0
+  fi
+
+  # Optional user mirrors: one prefix (https://mirror.example/) or template
+  # containing {url} per line in /data/adb/netbird/mirrors.
+  if [ -f "$NB_DIR/mirrors" ]; then
+    while IFS= read -r mirror_line || [ -n "$mirror_line" ]; do
+      mirror_line="$(printf '%s' "$mirror_line" | tr -d ' \r\t')"
+      case "$mirror_line" in
+        ''|'#'*) continue ;;
+      esac
+      case "$mirror_line" in
+        *'{url}'*)
+          mirror_before="${mirror_line%%\{url\}*}"
+          mirror_after="${mirror_line#*\{url\}}"
+          mirror_url="${mirror_before}${official_url}${mirror_after}"
+          ;;
+        *)
+          case "$mirror_line" in
+            */) ;;
+            *) mirror_line="${mirror_line}/" ;;
+          esac
+          mirror_url="${mirror_line}${official_url}"
+          ;;
+      esac
+      if try_netbird_source "$mirror_url" 0; then
         return 0
       fi
+    done < "$NB_DIR/mirrors"
+  fi
+
+  for mirror_prefix in $NETBIRD_MIRROR_PREFIXES; do
+    if try_netbird_source "${mirror_prefix}${official_url}" 0; then
+      return 0
     fi
-    rm -rf "$extract_dir" "$NB_STAGE/$archive"
   done
   return 1
 }

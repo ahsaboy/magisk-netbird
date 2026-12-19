@@ -155,6 +155,12 @@ done
 if [ -n "${FAKE_WGET_LOG:-}" ]; then
   printf '%s\n' "$url" >> "$FAKE_WGET_LOG"
 fi
+if [ -n "${FAKE_WGET_MATCH:-}" ]; then
+  case "$url" in
+    *"$FAKE_WGET_MATCH"*) ;;
+    *) exit 1 ;;
+  esac
+fi
 if [ "${FAKE_WGET_FAIL:-0}" = 1 ]; then
   exit 1
 fi
@@ -209,7 +215,7 @@ setup_case() {
   export TEST_TMPDIR="$case_dir/tmp"
   export TEST_CUSTOMIZE="$repo_dir/module/customize.sh"
   export FAKE_WGET_LOG="$case_dir/wget.log"
-  unset FAKE_WGET_FAIL FAKE_WGET_SOURCE || true
+  unset FAKE_WGET_FAIL FAKE_WGET_SOURCE FAKE_WGET_MATCH || true
 }
 
 run_customize() {
@@ -363,6 +369,45 @@ run_customize > "$case_dir/out.log" 2>&1 || { cat "$case_dir/out.log" >&2; fail 
 assert_contains "$NB_DIR/bin/netbird" "DOWNLOADED-$version"
 [ "$(cat "$NB_DIR/bin/netbird.version")" = "$version" ] || fail "mismatched download marker not written"
 assert_contains "$NB_DIR/scripts/netbird.service" "service $version"
+no_stage_left_behind
+
+# 2c. Thin package falls back to a public mirror when the official download fails.
+setup_case mirror
+mkdir -p "$NB_DIR"
+printf '%s\n' "https://my-mirror.example/{url}" > "$NB_DIR/mirrors"
+export TEST_ZIPFILE="$thin_zip"
+export FAKE_WGET_MATCH="https://my-mirror.example/"
+export FAKE_WGET_SOURCE="$downloaded_archive"
+run_customize > "$case_dir/out.log" 2>&1 || { cat "$case_dir/out.log" >&2; fail "custom mirror run failed"; }
+assert_contains "$NB_DIR/bin/netbird" "DOWNLOADED-$version"
+assert_contains "$FAKE_WGET_LOG" "https://github.com/netbirdio/netbird/releases/download/v$version/$checksum_name"
+assert_contains "$FAKE_WGET_LOG" "https://my-mirror.example/https://github.com/netbirdio/netbird/releases/download/v$version/$checksum_name"
+no_stage_left_behind
+
+# 2d. Built-in public mirrors are tried in order when the official source fails.
+setup_case builtinmirror
+mkdir -p "$NB_DIR"
+printf '%s\n' "https://unreachable.example/" "https://my-mirror.example/{url}" > "$NB_DIR/mirrors"
+export TEST_ZIPFILE="$thin_zip"
+export FAKE_WGET_MATCH="https://ghfast.top/"
+export FAKE_WGET_SOURCE="$downloaded_archive"
+run_customize > "$case_dir/out.log" 2>&1 || { cat "$case_dir/out.log" >&2; fail "builtin mirror run failed"; }
+assert_contains "$NB_DIR/bin/netbird" "DOWNLOADED-$version"
+assert_contains "$FAKE_WGET_LOG" "https://unreachable.example/https://github.com/netbirdio/netbird/releases/download/v$version/$checksum_name"
+assert_contains "$FAKE_WGET_LOG" "https://ghfast.top/https://github.com/netbirdio/netbird/releases/download/v$version/$checksum_name"
+no_stage_left_behind
+
+# 2e. Prefix-style custom mirrors get a trailing slash and are tried before built-ins.
+setup_case prefixmirror
+mkdir -p "$NB_DIR"
+printf '%s\n' "https://my-prefix.example" > "$NB_DIR/mirrors"
+export TEST_ZIPFILE="$thin_zip"
+export FAKE_WGET_MATCH="https://my-prefix.example/"
+export FAKE_WGET_SOURCE="$downloaded_archive"
+run_customize > "$case_dir/out.log" 2>&1 || { cat "$case_dir/out.log" >&2; fail "prefix mirror run failed"; }
+assert_contains "$NB_DIR/bin/netbird" "DOWNLOADED-$version"
+assert_contains "$FAKE_WGET_LOG" "https://my-prefix.example/https://github.com/netbirdio/netbird/releases/download/v$version/$checksum_name"
+assert_contains "$case_dir/out.log" "Downloaded NetBird $version"
 no_stage_left_behind
 
 # 3. A checksum mismatch aborts before touching the live installation.

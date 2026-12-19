@@ -59,7 +59,11 @@ sh tools/version.sh check
   目录，失败必须保持旧安装完整。
 - 仅代码包没有内置二进制：先看 `$NB_BIN_DIR/netbird.version` 标记，再尝试
   `netbird version`；匹配固定版本就复用，否则按 `NETBIRD` 下载对应架构归档并用
-  包内 `netbird/netbird_checksums.txt` 校验 SHA-256（含官方源与镜像回退）。
+  包内 `netbird/netbird_checksums.txt` 校验 SHA-256。下载顺序：官方 GitHub 源 →
+  `/data/adb/netbird/mirrors` 自定义镜像 → `customize.sh` 里的
+  `NETBIRD_MIRROR_PREFIXES` 内置公共镜像；自定义镜像每行一个前缀
+  （`https://mirror.example/`）或含 `{url}` 的模板，`#` 开头为注释。所有源在
+  使用前都必须通过 SHA-256 校验。
 - 修改 `customize.sh` 后先跑 `sh tests/install.test.sh`（包含模拟安装器测试）。
 
 ## 测试

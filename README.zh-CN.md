@@ -38,9 +38,12 @@ DNS 接管默认关闭，可通过 WebUI 的“使用 NetBird DNS”开关或 `n
 `magisk-netbird-<versionCode>-<version>.zip` 永远不附带 NetBird 二进制，
 是 KernelSU Modules 使用的资源，可安装于任意受支持的架构。安装时会复用已
 安装且版本匹配的二进制，若缺失或版本不一致则按固定的 NetBird 版本下载并
-校验 SHA-256（官方源不可达时回退镜像），因此安装仅代码更新包或通用包需要
-联网。支持 Magisk 更新检查的管理器可以从模块更新信息中获取新版本。ACTION
-按钮需要 Magisk v28+。
+校验 SHA-256（所有下载源都必须通过包内 checksums 校验）。安装器会先尝试
+官方 GitHub 发布，再尝试 `/data/adb/netbird/mirrors` 中的自定义镜像（每行
+一个前缀，例如 `https://your-mirror.example/`，或包含 `{url}` 的模板；
+`#` 开头为注释），最后尝试内置公共镜像。因此安装仅代码更新包或通用包
+需要联网。支持 Magisk 更新检查的管理器可以从模块更新信息中获取新版本。
+ACTION 按钮需要 Magisk v28+。
 
 ## 使用
 
