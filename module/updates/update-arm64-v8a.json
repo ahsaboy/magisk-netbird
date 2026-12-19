@@ -1,6 +1,6 @@
 {
-  "version": "v1.5.3-0.85.1",
-  "versionCode": 10503,
-  "zipUrl": "https://github.com/ahsaboy/magisk-netbird/releases/download/v1.5.3/magisk-netbird-10503-v1.5.3-0.85.1.zip",
+  "version": "v1.5.4-0.85.2",
+  "versionCode": 10504,
+  "zipUrl": "https://github.com/ahsaboy/magisk-netbird/releases/download/v1.5.4/magisk-netbird-10504-v1.5.4-0.85.2.zip",
   "changelog": "https://cdn.jsdelivr.net/gh/ahsaboy/magisk-netbird@main/release-notes.md"
 }
