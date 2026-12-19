@@ -14,8 +14,10 @@
 
 <p align="center"><b><a href="README.md">English</a> · <a href="README.zh-CN.md">中文</a></b></p>
 
-NetBird CLI 常驻进程的精简 Magisk 模块封装。为三种架构打包官方 NetBird
-二进制（当前 v0.85.2）。
+NetBird CLI 常驻进程的精简 Magisk 模块封装。发布包按设备架构分别打包。更新
+NetBird 版本时随包附带对应架构的官方二进制（当前 v0.85.2）；仅代码更新的
+版本体积较小，安装时复用已安装的二进制，缺失或版本不一致时按固定版本下载
+并校验 SHA-256。
 
 DNS 接管默认关闭，可通过 WebUI 的“使用 NetBird DNS”开关或 `netbird.service dns on` 启用。
 
@@ -23,13 +25,22 @@ DNS 接管默认关闭，可通过 WebUI 的“使用 NetBird DNS”开关或 `n
 
 | 压缩包 | 适用设备 |
 | --- | --- |
-| `magisk-netbird-<version>.zip` | arm64-v8a、armeabi-v7a 和 x86_64 |
+| `magisk-netbird-<versionCode>-<version>.zip` | 通用（仅代码，任意架构） |
+| `magisk-netbird_arm64-v8a-<versionCode>-<version>.zip` | arm64-v8a |
+| `magisk-netbird_armv7-<versionCode>-<version>.zip` | armeabi-v7a（32 位 ARM） |
+| `magisk-netbird_x86_64-<versionCode>-<version>.zip` | x86_64 |
 
 最新发布：<https://github.com/ahsaboy/magisk-netbird/releases/latest>
 
-发布 ZIP 内含三种架构的 NetBird 二进制，可安装于 arm64-v8a、32 位 ARM
-和 x86_64。支持 Magisk 更新检查的管理器可以从模块更新信息中获取新版本。
-ACTION 按钮需要 Magisk v28+。
+每个版本提供三个架构独立压缩包和一个通用仅代码压缩包。架构包由模块按架构
+指向的更新清单引用：包含 NetBird 更新的版本会附带对应架构的官方二进制，
+仅代码更新的版本则不包含二进制，从而保持更新包很小。通用的
+`magisk-netbird-<versionCode>-<version>.zip` 永远不附带 NetBird 二进制，
+是 KernelSU Modules 使用的资源，可安装于任意受支持的架构。安装时会复用已
+安装且版本匹配的二进制，若缺失或版本不一致则按固定的 NetBird 版本下载并
+校验 SHA-256（官方源不可达时回退镜像），因此安装仅代码更新包或通用包需要
+联网。支持 Magisk 更新检查的管理器可以从模块更新信息中获取新版本。ACTION
+按钮需要 Magisk v28+。
 
 ## 使用
 

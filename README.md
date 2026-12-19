@@ -14,8 +14,10 @@
 
 <p align="center"><b><a href="README.md">English</a> · <a href="README.zh-CN.md">中文</a></b></p>
 
-Minimal Magisk module wrapper for the NetBird CLI daemon. Official NetBird
-binaries (currently v0.85.2) are bundled for three architectures.
+Minimal Magisk module wrapper for the NetBird CLI daemon. Release packages are
+built per architecture. Releases that update NetBird bundle the matching
+official binary (currently v0.85.2); code-only releases are small and reuse or
+download the pinned NetBird version at install time.
 
 DNS interception is off by default. Enable it with the WebUI's **Use NetBird DNS** switch or `netbird.service dns on`.
 
@@ -23,13 +25,26 @@ DNS interception is off by default. Enable it with the WebUI's **Use NetBird DNS
 
 | Zip | Devices |
 | --- | --- |
-| `magisk-netbird-<version>.zip` | arm64-v8a, armeabi-v7a, and x86_64 |
+| `magisk-netbird-<versionCode>-<version>.zip` | universal, code-only (any architecture) |
+| `magisk-netbird_arm64-v8a-<versionCode>-<version>.zip` | arm64-v8a |
+| `magisk-netbird_armv7-<versionCode>-<version>.zip` | armeabi-v7a (32-bit ARM) |
+| `magisk-netbird_x86_64-<versionCode>-<version>.zip` | x86_64 |
 
 Latest release: <https://github.com/ahsaboy/magisk-netbird/releases/latest>
 
-The release ZIP contains all three NetBird binaries and installs on arm64-v8a,
-32-bit ARM, and x86_64. Magisk-compatible managers can check for updates from
-the module's update information. The ACTION button needs Magisk v28+.
+Each release provides three architecture-specific ZIPs plus a universal
+code-only ZIP. The architecture-specific packages are referenced by the
+module's per-architecture update manifests: packages from a NetBird update
+release include that architecture's official NetBird binary, while code-only
+releases omit it to keep updates small. The universal
+`magisk-netbird-<versionCode>-<version>.zip` never bundles the NetBird binary;
+it is the asset used by KernelSU Modules and works on any supported
+architecture. Installers reuse an installed binary when it matches the pinned
+NetBird version and otherwise download that exact version with SHA-256
+verification (falling back to a mirror), so installing a code-only ZIP or the
+universal ZIP needs network access. Magisk-compatible managers can check for
+updates from the module's update information. The ACTION button needs Magisk
+v28+.
 
 ## Usage
 

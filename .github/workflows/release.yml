@@ -10,9 +10,12 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     outputs:
-      asset_name: ${{ steps.release.outputs.asset-name }}
       display_version: ${{ steps.ver.outputs.display }}
       version_code: ${{ steps.ver.outputs.version_code }}
+      asset_universal: ${{ steps.packages.outputs.asset_universal }}
+      asset_arm64_v8a: ${{ steps.packages.outputs.asset_arm64_v8a }}
+      asset_armv7: ${{ steps.packages.outputs.asset_armv7 }}
+      asset_x86_64: ${{ steps.packages.outputs.asset_x86_64 }}
     steps:
       - uses: actions/checkout@v7
 
@@ -50,14 +53,19 @@ jobs:
             exit 1
           fi
 
+      - name: Test module scripts
+        run: |
+          sh tests/version.test.sh
+          sh tests/automation.test.sh
+          sh tests/install.test.sh
+
       - name: Resolve versions
         id: ver
         run: |
           set -euo pipefail
-          NB="$(curl -fsSL -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${{ github.token }}" \
-            https://api.github.com/repos/netbirdio/netbird/releases/latest | jq -r '.tag_name' | sed 's/^v//')"
-          case "$NB" in ''|null) echo "::error::cannot resolve latest NetBird version"; exit 1 ;; esac
+          MODULE_VERSION="$(sh tools/version.sh module-version)"
+          NB="$(sh tools/version.sh netbird-version)"
+          VC="$(sh tools/version.sh version-code)"
           TAG="${GITHUB_REF_NAME}"
           BASE="${TAG%%-(*}"
           V="${BASE#v}"
@@ -65,15 +73,28 @@ jobs:
           MAJ="${STABLE_VERSION%%.*}"; R="${STABLE_VERSION#*.}"; MIN="${R%%.*}"; PAT="${R#*.}"
           case "$MAJ$MIN$PAT" in ''|*[!0-9]*) echo "::error::tag '$TAG' is not vX.Y.Z or vX.Y.Z-prerelease"; exit 1 ;; esac
           BASE="v${STABLE_VERSION}"
-          VC="$(grep '^versionCode=' module/module.prop | cut -d= -f2)"
-          case "$VC" in ''|*[!0-9]*) echo "::error::module/module.prop has invalid versionCode"; exit 1 ;; esac
+          if [ "${BASE#v}" != "$MODULE_VERSION" ]; then
+            echo "::error::tag '$TAG' does not match VERSIONS MODULE=$MODULE_VERSION"
+            exit 1
+          fi
+          sh tools/version.sh check
+          PREV_VERSION="$(jq -r '.version // empty' module/update.json 2>/dev/null || true)"
+          PREV_NB="${PREV_VERSION##*-}"
+          case "$PREV_NB" in ''|*[!0-9.]*|*..*|.*|*.)
+            BUNDLE=true
+            ;;
+            *)
+              if [ "$PREV_NB" = "$NB" ]; then BUNDLE=false; else BUNDLE=true; fi
+              ;;
+          esac
+          DISPLAY_VERSION="$(sh tools/version.sh display-version)"
           {
             echo "nb=$NB"
-            echo "display=${BASE}-${NB}"
+            echo "display=${DISPLAY_VERSION}"
             echo "version_code=$VC"
+            echo "bundle=$BUNDLE"
           } >> "$GITHUB_OUTPUT"
-          sed -i "s|^version=.*|version=${BASE}-${NB}|" module/module.prop
-          echo "Building ${BASE} with NetBird ${NB} (versionCode ${VC})"
+          echo "Building ${BASE} with NetBird ${NB} (versionCode ${VC}, bundle=${BUNDLE})"
 
       - name: Prepare concise release notes
         run: |
@@ -90,7 +111,24 @@ jobs:
           ' CHANGELOG.md > release-notes.md
           test -s release-notes.md || { echo "::error::No changelog section found for ${TAG}"; exit 1; }
 
+      - name: Fetch NetBird checksums
+        env:
+          NETBIRD_VERSION: ${{ steps.ver.outputs.nb }}
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/netbirdio/netbird/releases/download/v${NETBIRD_VERSION}"
+          mkdir -p module/netbird
+          curl -fL --retry 3 -o module/netbird/netbird_checksums.txt "$BASE/netbird_${NETBIRD_VERSION}_checksums.txt"
+          for ARCH in amd64 arm64 armv6; do
+            FILE="netbird_${NETBIRD_VERSION}_linux_${ARCH}.tar.gz"
+            if ! awk -v f="$FILE" '$2 == f { found=1 } END { exit !found }' module/netbird/netbird_checksums.txt; then
+              echo "::error::$FILE missing from NetBird checksums"
+              exit 1
+            fi
+          done
+
       - name: Download and verify official NetBird binaries
+        if: steps.ver.outputs.bundle == 'true'
         env:
           NETBIRD_VERSION: ${{ steps.ver.outputs.nb }}
         run: |
@@ -100,8 +138,7 @@ jobs:
           for ARCH in amd64 arm64 armv6; do
             FILE="netbird_${NETBIRD_VERSION}_linux_${ARCH}.tar.gz"
             curl -fL --retry 3 -o "$FILE" "$BASE/$FILE"
-            curl -fL --retry 3 -o netbird_checksums.txt "$BASE/netbird_${NETBIRD_VERSION}_checksums.txt"
-            WANT="$(awk -v f="$FILE" '$2 == f { print $1 }' netbird_checksums.txt)"
+            WANT="$(awk -v f="$FILE" '$2 == f { print $1; exit }' module/netbird/netbird_checksums.txt)"
             GOT="$(sha256sum "$FILE" | awk '{ print $1 }')"
             if [ -z "$WANT" ] || [ "$WANT" != "$GOT" ]; then
               echo "::error::sha256 verification failed for $FILE (want=$WANT got=$GOT)"
@@ -119,23 +156,101 @@ jobs:
             install -m 755 "$BIN" "module/netbird/bin/$DEST"
           done
 
-      - name: Publish validated module release
-        id: release
+      - name: Package per-architecture modules
+        id: packages
+        env:
+          DISPLAY_VERSION: ${{ steps.ver.outputs.display }}
+          VERSION_CODE: ${{ steps.ver.outputs.version_code }}
+          BUNDLE: ${{ steps.ver.outputs.bundle }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          # Per-arch assets use an underscore after the module id so they do NOT
+          # match module.yaml's release.assetPattern (magisk-netbird-*.zip).
+          # KernelSU Modules requires exactly one matching asset; that is the
+          # universal code-only ZIP created below.
+          ARM64_NAME="magisk-netbird_arm64-v8a-${VERSION_CODE}-${DISPLAY_VERSION}.zip"
+          ARMV7_NAME="magisk-netbird_armv7-${VERSION_CODE}-${DISPLAY_VERSION}.zip"
+          X86_64_NAME="magisk-netbird_x86_64-${VERSION_CODE}-${DISPLAY_VERSION}.zip"
+          UNIVERSAL_NAME="magisk-netbird-${VERSION_CODE}-${DISPLAY_VERSION}.zip"
+          package_arch() {
+            key="$1"; bundled="$2"; name="$3"
+            dir="module-$key"
+            rm -rf "$dir"
+            cp -a module "$dir"
+            rm -rf "$dir/netbird/bin"
+            mkdir -p "$dir/netbird/bin"
+            cp "module/netbird/bin/nb-dns-$bundled" "$dir/netbird/bin/nb-dns-$bundled"
+            if [ "$BUNDLE" = "true" ]; then
+              cp "module/netbird/bin/netbird-$bundled" "$dir/netbird/bin/netbird-$bundled"
+            fi
+            (cd "$dir" && zip -X -qr "../dist/release/$name" .)
+          }
+          package_arch arm64-v8a arm64 "$ARM64_NAME"
+          package_arch armv7 arm "$ARMV7_NAME"
+          package_arch x86_64 x86_64 "$X86_64_NAME"
+          rm -rf module-universal
+          cp -a module module-universal
+          rm -rf module-universal/netbird/bin
+          mkdir -p module-universal/netbird/bin
+          cp module/netbird/bin/nb-dns-arm64 module/netbird/bin/nb-dns-arm module/netbird/bin/nb-dns-x86_64 module-universal/netbird/bin/
+          (cd module-universal && zip -X -qr "../dist/release/$UNIVERSAL_NAME" .)
+          {
+            echo "asset_universal=$UNIVERSAL_NAME"
+            echo "asset_arm64_v8a=$ARM64_NAME"
+            echo "asset_armv7=$ARMV7_NAME"
+            echo "asset_x86_64=$X86_64_NAME"
+          } >> "$GITHUB_OUTPUT"
+          ls -lh dist/release
+
+      - name: Validate universal package
         uses: KernelSU-Modules/tools/actions/module-release@e0ac1a6193e698beac3c2fc47dec88d180efca8a
         with:
-          module-dir: module
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          release-notes-file: release-notes.md
+          zip: dist/release/${{ steps.packages.outputs.asset_universal }}
+          asset-pattern: "magisk-netbird-*.zip"
+          dry-run: true
 
-      - name: Report release
+      - name: Validate arm64-v8a package
+        uses: KernelSU-Modules/tools/actions/module-release@e0ac1a6193e698beac3c2fc47dec88d180efca8a
+        with:
+          zip: dist/release/${{ steps.packages.outputs.asset_arm64_v8a }}
+          asset-pattern: "magisk-netbird-*.zip"
+          dry-run: true
+
+      - name: Validate armv7 package
+        uses: KernelSU-Modules/tools/actions/module-release@e0ac1a6193e698beac3c2fc47dec88d180efca8a
+        with:
+          zip: dist/release/${{ steps.packages.outputs.asset_armv7 }}
+          asset-pattern: "magisk-netbird-*.zip"
+          dry-run: true
+
+      - name: Validate x86_64 package
+        uses: KernelSU-Modules/tools/actions/module-release@e0ac1a6193e698beac3c2fc47dec88d180efca8a
+        with:
+          zip: dist/release/${{ steps.packages.outputs.asset_x86_64 }}
+          asset-pattern: "magisk-netbird-*.zip"
+          dry-run: true
+
+      - name: Publish release with per-architecture packages
         env:
-          ASSET_NAME: ${{ steps.release.outputs.asset-name }}
-          SHA256: ${{ steps.release.outputs.sha256 }}
-          RELEASE_URL: ${{ steps.release.outputs.release-url }}
+          GH_TOKEN: ${{ github.token }}
+          NETBIRD_VERSION: ${{ steps.ver.outputs.nb }}
+          BUNDLE: ${{ steps.ver.outputs.bundle }}
+          ZIP_UNIVERSAL: dist/release/${{ steps.packages.outputs.asset_universal }}
+          ZIP_ARM64: dist/release/${{ steps.packages.outputs.asset_arm64_v8a }}
+          ZIP_ARMV7: dist/release/${{ steps.packages.outputs.asset_armv7 }}
+          ZIP_X86_64: dist/release/${{ steps.packages.outputs.asset_x86_64 }}
         run: |
-          echo "Published ${ASSET_NAME}"
-          echo "sha256 ${SHA256}"
-          echo "${RELEASE_URL}"
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          case "$GITHUB_REF_NAME" in *-*) PRERELEASE_FLAG="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" "$ZIP_UNIVERSAL" "$ZIP_ARM64" "$ZIP_ARMV7" "$ZIP_X86_64" \
+            --draft --verify-tag --title "$GITHUB_REF_NAME" $PRERELEASE_FLAG \
+            --notes-file release-notes.md
+          gh release edit "$GITHUB_REF_NAME" --draft=false
+          gh release view "$GITHUB_REF_NAME" --json isDraft,assets \
+            --jq '. as $r | if $r.isDraft or ($r.assets | length) != 4 then error("release is not published with four assets") else $r.assets[].name end'
+          echo "Published ${GITHUB_REF_NAME} with NetBird ${NETBIRD_VERSION} (bundle=${BUNDLE})"
 
   manifests:
     if: startsWith(github.ref, 'refs/tags/')
@@ -148,13 +263,15 @@ jobs:
 
       - name: Update Magisk manifests
         env:
-          ASSET_NAME: ${{ needs.release.outputs.asset_name }}
           VERSION: ${{ needs.release.outputs.display_version }}
           VERSION_CODE: ${{ needs.release.outputs.version_code }}
+          ASSET_UNIVERSAL: ${{ needs.release.outputs.asset_universal }}
+          ASSET_ARM64_V8A: ${{ needs.release.outputs.asset_arm64_v8a }}
+          ASSET_ARMV7: ${{ needs.release.outputs.asset_armv7 }}
+          ASSET_X86_64: ${{ needs.release.outputs.asset_x86_64 }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          ZIP_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET_NAME}"
           NOTES_URL="https://cdn.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/release-notes.md"
           TAG_BASE="${TAG%%-*}"
           awk -v tag="$TAG_BASE" '
@@ -168,16 +285,17 @@ jobs:
           ' CHANGELOG.md > release-notes.md
           test -s release-notes.md || { echo "::error::No changelog section found for ${TAG_BASE}"; exit 1; }
           mkdir -p module/updates
-          for KEY in x86_64 arm64-v8a armv7; do
+          write_manifest() {
+            asset="$1"; output="$2"
+            zip_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
             jq -n --arg v "$VERSION" --argjson vc "$VERSION_CODE" \
-              --arg z "$ZIP_URL" --arg c "$NOTES_URL" \
-              '{version: $v, versionCode: $vc, zipUrl: $z, changelog: $c}' \
-              > "module/updates/update-${KEY}.json"
-          done
-          jq -n --arg v "$VERSION" --argjson vc "$VERSION_CODE" \
-            --arg z "$ZIP_URL" --arg c "$NOTES_URL" \
-            '{version: $v, versionCode: $vc, zipUrl: $z, changelog: $c}' \
-            > module/update.json
+              --arg z "$zip_url" --arg c "$NOTES_URL" \
+              '{version: $v, versionCode: $vc, zipUrl: $z, changelog: $c}' > "$output"
+          }
+          write_manifest "$ASSET_ARM64_V8A" module/updates/update-arm64-v8a.json
+          write_manifest "$ASSET_ARMV7" module/updates/update-armv7.json
+          write_manifest "$ASSET_X86_64" module/updates/update-x86_64.json
+          write_manifest "$ASSET_UNIVERSAL" module/update.json
           cp module/update.json update.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

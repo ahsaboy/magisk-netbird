@@ -8,11 +8,18 @@ if [ "$BOOTMODE" != true ]; then
   abort "! Install from recovery is not supported"
 fi
 
-NB_DIR="/data/adb/netbird"
+NB_DIR="${NB_DIR:-/data/adb/netbird}"
 NB_BIN_DIR="$NB_DIR/bin"
 NB_SCRIPTS_DIR="$NB_DIR/scripts"
 NB_RUN_DIR="$NB_DIR/run"
 NB_CERT_DIR="$NB_DIR/certs"
+NB_DEV_DIR="${NB_DEV_DIR:-/dev}"
+NB_STAGE="$NB_DIR/.install.$$"
+
+cleanup_install() {
+  rm -rf "$NB_STAGE"
+}
+trap cleanup_install EXIT HUP INT TERM
 
 case "$ARCH" in
   arm64)
@@ -55,59 +62,75 @@ gh_fetch() {
   return 1
 }
 
-# Verify the downloaded archive against the release checksums.txt (sha256).
-gh_verify_sha256() {
-  verify_file="$1"
-  if ! command -v sha256sum >/dev/null 2>&1; then
-    ui_print "! sha256sum unavailable; skipping SHA256 verification"
-    return 0
-  fi
-  verify_name="$(basename "$verify_file")"
-  sums_name="$(echo "$verify_name" | sed 's/_linux_.*$//')_checksums.txt"
-  sums_url="$(grep -o '"browser_download_url": *"[^"]*"' "$release_json" | grep "$sums_name" |
-    sed 's/.*"browser_download_url": *"\([^"]*\)".*/\1/' | head -n 1)"
-  if [ -z "$sums_url" ]; then
-    ui_print "! No checksums file ($sums_name) in release; skipping SHA256 verification"
-    return 0
-  fi
-  if ! gh_fetch 30 "$TMPDIR/$sums_name" "$sums_url"; then
-    ui_print "! Unable to download checksums file; skipping SHA256 verification"
-    return 0
-  fi
-  expected="$(grep " $verify_name\$" "$TMPDIR/$sums_name" | awk '{ print $1 }' | head -n 1)"
-  if [ -z "$expected" ]; then
-    ui_print "! $verify_name not listed in checksums; skipping SHA256 verification"
-    return 0
-  fi
-  actual="$(sha256sum "$verify_file" | awk '{ print $1 }')"
-  if [ "$expected" != "$actual" ]; then
-    ui_print "! SHA256 mismatch for $verify_name"
-    ui_print "!  expected: $expected"
-    ui_print "!  actual:   $actual"
-    rm -f "$verify_file"
-    return 1
-  fi
-  ui_print "- SHA256 verified: $verify_name"
+valid_version() {
+  case "${1:-}" in ''|*[!0-9.]*|*..*|.*|*.) return 1 ;; esac
+  return 0
 }
 
-gh_download() {
-  repo="$1"
-  match="$2"
-  release_json="$TMPDIR/gh-release.json"
-  gh_fetch 10 "$release_json" "https://api.github.com/repos/${repo}/releases/latest" || return 1
-  download_url="$(
-    grep -o '"browser_download_url": *"[^"]*"' "$release_json" |
-      grep "$match" |
-      sed 's/.*"browser_download_url": *"\([^"]*\)".*/\1/' |
-      head -n 1 || true
-  )"
-  if [ -z "$download_url" ]; then
-    return 1
+zip_netbird_version() {
+  unzip -p "$ZIPFILE" netbird/netbird.version 2>/dev/null | tr -d ' \r\n'
+}
+
+installed_netbird_version() {
+  [ -x "$NB_BIN_DIR/netbird" ] || return 1
+  if [ -f "$NB_BIN_DIR/netbird.version" ]; then
+    marker_version="$(tr -d ' \r\n' < "$NB_BIN_DIR/netbird.version" 2>/dev/null || true)"
+    if valid_version "$marker_version"; then
+      printf '%s\n' "$marker_version"
+      return 0
+    fi
   fi
-  filename=$(basename "$download_url")
-  ui_print "- Downloading $filename"
-  gh_fetch 120 "$TMPDIR/$filename" "$download_url" || return 1
-  gh_verify_sha256 "$TMPDIR/$filename" || return 1
+  bin_version="$("$NB_BIN_DIR/netbird" version 2>/dev/null | head -n 1 | tr -d ' \r\n' || true)"
+  if valid_version "$bin_version"; then
+    printf '%s\n' "$bin_version"
+    return 0
+  fi
+  return 1
+}
+
+download_netbird() {
+  download_version="$1"
+  valid_version "$download_version" || return 1
+  archive="netbird_${download_version}_linux_${RELEASE_ARCH}.tar.gz"
+  checksums="$(unzip -p "$ZIPFILE" netbird/netbird_checksums.txt 2>/dev/null || true)"
+  expected_sha="$(printf '%s\n' "$checksums" | awk -v f="$archive" '$2 == f { print $1; exit }' | tr 'A-F' 'a-f')"
+  case "$expected_sha" in ''|*[!0-9a-f]*) return 1 ;; esac
+  [ "${#expected_sha}" -eq 64 ] || return 1
+  command -v sha256sum >/dev/null 2>&1 || {
+    ui_print "! sha256sum unavailable; cannot verify NetBird download"
+    return 1
+  }
+  official_url="https://github.com/netbirdio/netbird/releases/download/v${download_version}/${archive}"
+  extract_dir="$NB_STAGE/netbird-extract"
+  for download_url in \
+    "$official_url" \
+    "https://v4.gh-proxy.org/$official_url" \
+    "https://gh-proxy.com/$official_url"; do
+    ui_print "- Downloading $archive"
+    if ! gh_fetch 120 "$NB_STAGE/$archive" "$download_url"; then
+      ui_print "! Download failed, trying next source"
+      continue
+    fi
+    actual_sha="$(sha256sum "$NB_STAGE/$archive" | awk '{ print $1 }' | tr 'A-F' 'a-f')"
+    if [ "$actual_sha" != "$expected_sha" ]; then
+      ui_print "! SHA256 mismatch, trying next source"
+      rm -f "$NB_STAGE/$archive"
+      continue
+    fi
+    rm -rf "$extract_dir"
+    mkdir -p "$extract_dir" || return 1
+    if tar -xzf "$NB_STAGE/$archive" -C "$extract_dir"; then
+      found="$(find "$extract_dir" -type f -name netbird | head -n 1)"
+      if [ -n "$found" ]; then
+        mv -f "$found" "$NB_STAGE/bin/netbird" || return 1
+        rm -rf "$extract_dir" "$NB_STAGE/$archive"
+        ui_print "- Downloaded NetBird $download_version"
+        return 0
+      fi
+    fi
+    rm -rf "$extract_dir" "$NB_STAGE/$archive"
+  done
+  return 1
 }
 
 ui_print "- Extracting module files"
@@ -134,46 +157,80 @@ if [ -f "$MODPATH/module.prop" ]; then
   fi
 fi
 
+DESIRED_VERSION="$(zip_netbird_version || true)"
+if [ -n "$DESIRED_VERSION" ]; then
+  valid_version "$DESIRED_VERSION" || abort "! Invalid NetBird version in package: $DESIRED_VERSION"
+fi
+
 mkdir -p "$NB_BIN_DIR" "$NB_SCRIPTS_DIR" "$NB_RUN_DIR" "$NB_CERT_DIR" "$MODPATH/system/bin"
-echo "$MODPATH" > "$NB_DIR/module.path"
-
-unzip -qqjo "$ZIPFILE" "netbird/scripts/*" -d "$NB_SCRIPTS_DIR"
-unzip -qqjo "$ZIPFILE" "netbird/settings.sh" -d "$NB_DIR"
-unzip -qqjo "$ZIPFILE" "netbird/bin/nb-dns-$BUNDLED_ARCH" -d "$NB_BIN_DIR" 2>/dev/null || true
-if [ -f "$NB_BIN_DIR/nb-dns-$BUNDLED_ARCH" ]; then
-  mv -f "$NB_BIN_DIR/nb-dns-$BUNDLED_ARCH" "$NB_BIN_DIR/nb-dns"
-fi
-# User-config template; the live config is /data/adb/netbird/.env and is
-# never touched by updates.
-unzip -qqjo "$ZIPFILE" "netbird/netbird.env.example" -d "$NB_DIR" 2>/dev/null || true
-
-# Bundled binary: stage into a fresh temp dir and check for the FILE (device
-# unzip returns rc=0 even when no member matched), then atomically replace.
-# rm first avoids ETXTBSY when the old daemon still has the file mapped.
-rm -rf "$NB_DIR/.newbin"
-mkdir -p "$NB_DIR/.newbin" "$NB_BIN_DIR"
-unzip -qqjo "$ZIPFILE" "netbird/bin/netbird-$BUNDLED_ARCH" -d "$NB_DIR/.newbin" 2>/dev/null || true
-new_bin="$NB_DIR/.newbin/netbird-$BUNDLED_ARCH"
-if [ ! -f "$new_bin" ]; then
-  unzip -qqjo "$ZIPFILE" "netbird/bin/netbird" -d "$NB_DIR/.newbin" 2>/dev/null || true
-  new_bin="$NB_DIR/.newbin/netbird"
-fi
-if [ -f "$new_bin" ]; then
-  rm -f "$NB_BIN_DIR/netbird"
-  mv -f "$new_bin" "$NB_BIN_DIR/netbird"
-  ui_print "- Installed bundled netbird binary"
+rm -rf "$NB_STAGE"
+mkdir -p "$NB_STAGE/scripts" "$NB_STAGE/bin" || abort "! Unable to create staging directory"
+unzip -qqjo "$ZIPFILE" "netbird/scripts/*" -d "$NB_STAGE/scripts" || abort "! Unable to extract module scripts"
+unzip -qqjo "$ZIPFILE" "netbird/settings.sh" -d "$NB_STAGE" 2>/dev/null || true
+unzip -qqjo "$ZIPFILE" "netbird/netbird.env.example" -d "$NB_STAGE" 2>/dev/null || true
+unzip -qqjo "$ZIPFILE" "netbird/bin/nb-dns-$BUNDLED_ARCH" -d "$NB_STAGE/bin" 2>/dev/null || true
+[ -f "$NB_STAGE/scripts/netbird.service" ] || abort "! Module scripts are missing from the package"
+[ -f "$NB_STAGE/settings.sh" ] || abort "! settings.sh is missing from the package"
+if [ -f "$NB_STAGE/bin/nb-dns-$BUNDLED_ARCH" ]; then
+  mv -f "$NB_STAGE/bin/nb-dns-$BUNDLED_ARCH" "$NB_STAGE/bin/nb-dns"
 else
-  ui_print "! No bundled netbird binary in zip; keeping existing or downloading"
+  ui_print "! No nb-dns helper for $BUNDLED_ARCH in package"
 fi
-rm -rf "$NB_DIR/.newbin"
 
-if [ ! -f "$NB_BIN_DIR/netbird" ]; then
-  gh_download "netbirdio/netbird" "netbird_.*_linux_${RELEASE_ARCH}\\.tar\\.gz" || abort "! Unable to download NetBird release"
-  tar -xzf "$TMPDIR/$filename" -C "$TMPDIR" || abort "! Unable to extract NetBird archive"
-  found="$(find "$TMPDIR" -type f -name netbird | head -n 1)"
-  [ -n "$found" ] || abort "! NetBird binary not found in archive"
-  mv -f "$found" "$NB_BIN_DIR/netbird"
+# Bundled binary (full release): stage into the install dir and check for the
+# FILE (device unzip returns rc=0 even when no member matched).
+staged_binary=""
+unzip -qqjo "$ZIPFILE" "netbird/bin/netbird-$BUNDLED_ARCH" -d "$NB_STAGE/bin" 2>/dev/null || true
+if [ -f "$NB_STAGE/bin/netbird-$BUNDLED_ARCH" ]; then
+  mv -f "$NB_STAGE/bin/netbird-$BUNDLED_ARCH" "$NB_STAGE/bin/netbird"
+  staged_binary="$NB_STAGE/bin/netbird"
+else
+  unzip -qqjo "$ZIPFILE" "netbird/bin/netbird" -d "$NB_STAGE/bin" 2>/dev/null || true
+  if [ -f "$NB_STAGE/bin/netbird" ]; then
+    staged_binary="$NB_STAGE/bin/netbird"
+  fi
 fi
+
+if [ -n "$staged_binary" ]; then
+  ui_print "- Using bundled NetBird binary"
+else
+  [ -n "$DESIRED_VERSION" ] || abort "! Package has no NetBird binary or pinned NetBird version"
+  current_version="$(installed_netbird_version || true)"
+  if [ "$current_version" = "$DESIRED_VERSION" ]; then
+    ui_print "- Keeping installed NetBird $current_version"
+  else
+    if [ -n "$current_version" ]; then
+      ui_print "- Installed NetBird $current_version; downloading $DESIRED_VERSION"
+    else
+      ui_print "- NetBird $DESIRED_VERSION is not installed; downloading"
+    fi
+    download_netbird "$DESIRED_VERSION" || abort "! Unable to download and verify NetBird $DESIRED_VERSION for $ARCH"
+    staged_binary="$NB_STAGE/bin/netbird"
+  fi
+fi
+
+# Everything is staged and verified; apply it to the live installation now so
+# a failed download/checksum never leaves scripts and binary out of sync.
+for staged_script in "$NB_STAGE/scripts"/*; do
+  [ -f "$staged_script" ] || continue
+  mv -f "$staged_script" "$NB_SCRIPTS_DIR/${staged_script##*/}" || abort "! Unable to install module scripts"
+done
+mv -f "$NB_STAGE/settings.sh" "$NB_DIR/settings.sh" || abort "! Unable to install settings.sh"
+if [ -f "$NB_STAGE/netbird.env.example" ]; then
+  mv -f "$NB_STAGE/netbird.env.example" "$NB_DIR/netbird.env.example"
+fi
+if [ -f "$NB_STAGE/bin/nb-dns" ]; then
+  rm -f "$NB_BIN_DIR/nb-dns"
+  mv -f "$NB_STAGE/bin/nb-dns" "$NB_BIN_DIR/nb-dns" || abort "! Unable to install nb-dns helper"
+fi
+if [ -n "$staged_binary" ]; then
+  rm -f "$NB_BIN_DIR/netbird"
+  mv -f "$staged_binary" "$NB_BIN_DIR/netbird" || abort "! Unable to install NetBird binary"
+fi
+if [ -n "$DESIRED_VERSION" ]; then
+  printf '%s\n' "$DESIRED_VERSION" > "$NB_BIN_DIR/netbird.version"
+fi
+echo "$MODPATH" > "$NB_DIR/module.path"
 
 ln -sf "$NB_BIN_DIR/netbird" "$MODPATH/system/bin/netbird"
 ln -sf "$NB_SCRIPTS_DIR/netbird.service" "$MODPATH/system/bin/netbird.service"
@@ -190,8 +247,8 @@ fi
 ui_print "- Starting NetBird service in background"
 "$NB_SCRIPTS_DIR/start.sh" postinstall >/dev/null 2>&1 &
 
-ln -sf "$NB_BIN_DIR/netbird" /dev/netbird
-ln -sf "$NB_SCRIPTS_DIR/netbird.service" /dev/netbird.service
+ln -sf "$NB_BIN_DIR/netbird" "$NB_DEV_DIR/netbird"
+ln -sf "$NB_SCRIPTS_DIR/netbird.service" "$NB_DEV_DIR/netbird.service"
 
 ui_print "-----------------------------------------------------------"
 ui_print " NetBird commands"

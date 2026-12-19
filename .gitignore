@@ -6,6 +6,8 @@ ui/.vite/
 
 # Binaries (per-arch, populated at build time)
 module/netbird/bin/
+module/netbird/netbird_checksums.txt
+/module-*/
 
 # IDE
 .idea/

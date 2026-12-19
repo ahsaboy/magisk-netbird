@@ -29,6 +29,7 @@ export NB_DIR="$tmp_dir"
 export NB_WATCHDOG=off
 automation="$tmp_dir/scripts/automation.sh"
 schedule="daily:$(date -d '1 minute ago' '+%H:%M')"
+second_schedule="daily:$(date -d '2 minutes ago' '+%H:%M')"
 rule_id="$(sh "$automation" save '' "Night disconnect" disconnect 1 all "$schedule")"
 notify_id="$(sh "$automation" save '' "Notify disconnect" disconnect 1 all "$schedule" 1)"
 localized_id="$(sh "$automation" save '' '夜间连接规则' connect 0 all "$schedule")"
@@ -68,7 +69,7 @@ sh "$automation" evaluate
 grep -F "rule=$connect_id action=connect event=conflict key=$connect_id:" "$journal" >/dev/null
 sh "$automation" evaluate
 [ ! -f "$tmp_dir/actions.log" ]
-any_second_schedule="daily:$(date -d '2 minutes ago' '+%H:%M')"
+any_second_schedule="$second_schedule"
 any_id="$(sh "$automation" save '' 'Any matching' connect 1 any "$schedule" "$any_second_schedule")"
 all_id="$(sh "$automation" save '' 'All matching' connect 1 all "$schedule" "$schedule")"
 sh "$automation" evaluate

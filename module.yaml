@@ -16,4 +16,6 @@ compatibility:
   androidMinApi: 23
   architectures: [arm64-v8a, armeabi-v7a, x86_64]
 release:
+  # KernelSU Modules requires exactly one release asset to match this glob:
+  # the universal code-only ZIP. Per-arch ZIPs use magisk-netbird_<arch>-...zip.
   assetPattern: "magisk-netbird-*.zip"
