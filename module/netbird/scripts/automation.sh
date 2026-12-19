@@ -412,7 +412,13 @@ notify_rule_result() {
     *) return 0 ;;
   esac
   notify_message="NetBird 自动化：$notify_rule_name - $notify_result"
-  cmd notification post -S bigtext -t "NetBird 自动化" "netbird-automation-$notify_rule_id" "$notify_message" >/dev/null 2>&1 || true
+  # Root (uid 0) notifications are silently dropped on recent Android builds,
+  # so post as the shell uid (2000); detach stdin because rule evaluation
+  # runs with stdin redirected from the rule list.
+  if command -v busybox >/dev/null 2>&1; then
+    busybox setuidgid 2000 cmd notification post -S bigtext -t "NetBird 自动化" "netbird-automation-$notify_rule_id" "$notify_message" </dev/null >/dev/null 2>&1 && return 0
+  fi
+  cmd notification post -S bigtext -t "NetBird 自动化" "netbird-automation-$notify_rule_id" "$notify_message" </dev/null >/dev/null 2>&1 || true
 }
 
 execute_rule() {
