@@ -24,8 +24,31 @@ valid_name() {
 }
 
 valid_action() {
-  case "${1:-}" in connect|disconnect) return 0 ;; esac
+  case "${1:-}" in connect|disconnect|notify) return 0 ;; esac
   return 1
+}
+
+valid_peer_fqdn() {
+  case "${1:-}" in
+    ''|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  [ "${#1}" -le 192 ]
+}
+
+valid_condition() {
+  case "${1:-}" in
+    peer-online:*) valid_peer_fqdn "${1#peer-online:}" ;;
+    peer-offline:*) valid_peer_fqdn "${1#peer-offline:}" ;;
+    peer-type:*)
+      peer_condition_rest="${1#peer-type:}"
+      case "$peer_condition_rest" in *:*) ;; *) return 1 ;; esac
+      peer_condition_fqdn="${peer_condition_rest%:*}"
+      peer_condition_type="${peer_condition_rest##*:}"
+      case "$peer_condition_type" in P2P|Relayed) ;; *) return 1 ;; esac
+      valid_peer_fqdn "$peer_condition_fqdn"
+      ;;
+    *) valid_schedule "$1" ;;
+  esac
 }
 
 valid_schedule() {
@@ -101,7 +124,7 @@ parse_rule() {
     case "$rule_key" in
       id|name|action|enabled|mode|notify|order|priority) ;;
       condition)
-        valid_schedule "$rule_value" || return 1
+        valid_condition "$rule_value" || return 1
         parsed_condition_count=$((parsed_condition_count + 1))
         [ "$parsed_condition_count" -le 8 ] || return 1
         if [ -n "$parsed_conditions" ]; then parsed_conditions="$parsed_conditions,$rule_value"; else parsed_conditions="$rule_value"; fi
@@ -165,7 +188,7 @@ write_rule() {
       *)
         write_condition_count=$((write_condition_count + 1))
         [ "$write_condition_count" -le 8 ] || return 2
-        valid_schedule "$write_arg" || return 2
+        valid_condition "$write_arg" || return 2
         write_condition_args="$write_condition_args $write_arg"
         ;;
     esac
@@ -250,7 +273,7 @@ valid_journal_line() {
   journal_timestamp="${2#ts=}"
   case "$journal_timestamp" in *[!0-9T:+-]*) return 1 ;; esac
   case "$3" in rule=auto-[a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9]) ;; *) return 1 ;; esac
-  case "$4" in action=connect|action=disconnect) ;; *) return 1 ;; esac
+  case "$4" in action=connect|action=disconnect|action=notify) ;; *) return 1 ;; esac
   case "$5" in event=started|event=success|event=skipped|event=failed|event=conflict) ;; *) return 1 ;; esac
   case "$6" in key=*) valid_journal_key "${6#key=}" || return 1 ;; *) return 1 ;; esac
   journal_line_rule="${3#rule=}"
@@ -397,6 +420,18 @@ automation_status_json() {
   fi
 }
 
+notify_action() {
+  notify_rule_id="$1"
+  notify_rule_name="$2"
+  command -v cmd >/dev/null 2>&1 || return 1
+  notify_message="NetBird 自动化：$notify_rule_name"
+  # Same shell-uid and detached-stdin requirements as notify_rule_result.
+  if command -v busybox >/dev/null 2>&1; then
+    busybox setuidgid 2000 cmd notification post -S bigtext -t "NetBird 自动化" "netbird-automation-$notify_rule_id" "$notify_message" </dev/null >/dev/null 2>&1 && return 0
+  fi
+  cmd notification post -S bigtext -t "NetBird 自动化" "netbird-automation-$notify_rule_id" "$notify_message" </dev/null >/dev/null 2>&1
+}
+
 notify_rule_result() {
   notify_enabled="$1"
   notify_rule_id="$2"
@@ -428,6 +463,15 @@ execute_rule() {
   execute_notify="$4"
   execute_key="$5"
   execute_service="$NB_SCRIPTS_DIR/netbird.service"
+  if [ "$execute_action" = notify ]; then
+    journal_event "$execute_id" "$execute_action" started "$execute_key" || return 1
+    if notify_action "$execute_id" "$execute_name"; then
+      journal_event "$execute_id" "$execute_action" success "$execute_key"
+      return 0
+    fi
+    journal_event "$execute_id" "$execute_action" failed "$execute_key"
+    return 1
+  fi
   if automation_daemon_running; then
     execute_status="$(automation_status_json || true)"
   else
@@ -465,26 +509,72 @@ execute_rule() {
   return "$execute_rc"
 }
 
-# `all` requires every condition to resolve to the same planned minute;
-# `any` evaluates each due planned minute independently.
+peer_status_field() {
+  printf '%s\n' "$1" | grep -o "\"$2\":\"[^\"]*\"" | head -n 1 | cut -d'"' -f4
+}
+
+# One "fqdn<TAB>status<TAB>connectionType" line per peer from status --json.
+peer_status_rows() {
+  printf '%s\n' "$1" | sed 's/{"fqdn"/\
+{"fqdn"/g' | while IFS= read -r peer_status_obj; do
+    case "$peer_status_obj" in *'"fqdn"'*) ;; *) continue ;; esac
+    peer_status_fqdn="$(peer_status_field "$peer_status_obj" fqdn)"
+    valid_peer_fqdn "$peer_status_fqdn" || continue
+    peer_status_state="$(peer_status_field "$peer_status_obj" status)"
+    peer_status_type="$(peer_status_field "$peer_status_obj" connectionType)"
+    case "$peer_status_state" in Connected|Disconnected|Connecting) ;; *) peer_status_state="Unknown" ;; esac
+    case "$peer_status_type" in P2P|Relayed) ;; *) peer_status_type="-" ;; esac
+    printf '%s\t%s\t%s\n' "$peer_status_fqdn" "$peer_status_state" "$peer_status_type"
+  done
+}
+
+# Emit event-condition tokens for transitions between two peer snapshots.
+peer_transitions() {
+  awk -F '\t' '
+    FILENAME == ARGV[1] {
+      if ($1 != "") { pst[$1] = $2; pty[$1] = $3; seen[$1] = 1 }
+      next
+    }
+    $1 != "" {
+      seen[$1] = 1
+      if ($2 == "Connected" && pst[$1] != "Connected") print "peer-online:" $1
+      if (pst[$1] == "Connected" && $2 != "Connected") print "peer-offline:" $1
+      if ($2 == "Connected" && pst[$1] == "Connected" && pty[$1] != $3 && ($3 == "P2P" || $3 == "Relayed")) print "peer-type:" $1 ":" $3
+      cur[$1] = 1
+    }
+    END {
+      for (f in seen) if (!(f in cur) && pst[f] == "Connected") print "peer-offline:" f
+    }
+  ' "$1" "$2"
+}
+
+# `all` requires every condition to match the current evaluation and time
+# conditions to resolve to the same planned minute; `any` evaluates each due
+# planned minute or peer event independently. Notify actions never conflict
+# with connect/disconnect in the same minute.
 evaluate_occurrence() {
   evaluate_id="$1"
   evaluate_name="$2"
   evaluate_action="$3"
   evaluate_notify="$4"
   evaluate_key="$evaluate_id:$5"
-  chosen_action="$(awk -F '\t' -v wanted="$5" '$1 == wanted { print $2; exit }' "$occurrence_actions")"
-  if [ -z "$chosen_action" ]; then
-    printf '%s\t%s\n' "$5" "$evaluate_action" >> "$occurrence_actions"
-    chosen_action="$evaluate_action"
-  fi
-  if [ "$chosen_action" != "$evaluate_action" ]; then
+  conflict_action=""
+  while IFS="$(printf '\t')" read -r occurrence_minute occurrence_action; do
+    [ "$occurrence_minute" = "$5" ] || continue
+    if [ "$occurrence_action" != "$evaluate_action" ] &&
+      [ "$occurrence_action" != notify ] && [ "$evaluate_action" != notify ]; then
+      conflict_action="$occurrence_action"
+      break
+    fi
+  done < "$occurrence_actions"
+  if [ -n "$conflict_action" ]; then
     if ! journal_has_event "$evaluate_key" conflict; then
       journal_event "$evaluate_id" "$evaluate_action" conflict "$evaluate_key"
       notify_rule_result "$evaluate_notify" "$evaluate_id" "$evaluate_name" conflict
     fi
     return 0
   fi
+  printf '%s\t%s\n' "$5" "$evaluate_action" >> "$occurrence_actions"
   journal_has_key "$evaluate_key" && return 0
   execute_rule "$evaluate_id" "$evaluate_name" "$evaluate_action" "$evaluate_notify" "$evaluate_key" || true
 }
@@ -493,36 +583,74 @@ evaluate_rules() {
   acquire_lock || return 1
   occurrence_actions="$NB_RUN_DIR/automation.actions.$$"
   rules_tmp="$NB_RUN_DIR/automation.rules.$$"
+  transition_file="$NB_RUN_DIR/automation.events.$$"
+  peers_snapshot="$NB_RUN_DIR/automation.peers"
+  peers_snapshot_new="$NB_RUN_DIR/automation.peers.$$"
   : > "$occurrence_actions" || { release_lock; return 1; }
-  list_rules > "$rules_tmp" || { rm -f "$rules_tmp" "$occurrence_actions"; release_lock; return 1; }
+  : > "$transition_file" || { rm -f "$transition_file"; release_lock; return 1; }
+  list_rules > "$rules_tmp" || { rm -f "$rules_tmp" "$occurrence_actions" "$transition_file"; release_lock; return 1; }
+  if awk -F '\t' '$4 == 1 && $6 ~ /(^|,)peer-(online|offline|type):/ { found = 1 } END { exit !found }' "$rules_tmp"; then
+    evaluate_status="$(automation_status_json || true)"
+    case "$evaluate_status" in
+      *'"daemonStatus"'*)
+        [ -f "$peers_snapshot" ] || { : > "$peers_snapshot"; chmod 0600 "$peers_snapshot" 2>/dev/null || true; }
+        peer_status_rows "$evaluate_status" > "$peers_snapshot_new" || true
+        peer_transitions "$peers_snapshot" "$peers_snapshot_new" > "$transition_file" || true
+        chmod 0600 "$peers_snapshot_new" 2>/dev/null || true
+        mv -f "$peers_snapshot_new" "$peers_snapshot" 2>/dev/null || true
+        ;;
+    esac
+  fi
+  event_occurrence="$(date '+%Y-%m-%dT%H:%M')"
   while IFS="$(printf '\t')" read -r parsed_id parsed_name parsed_action parsed_enabled parsed_mode parsed_conditions parsed_notify; do
     [ "$parsed_enabled" = 1 ] || continue
     due_occurrences=""
     matched_conditions=0
     condition_count=0
+    matched_event=0
     for parsed_schedule in $(printf '%s' "$parsed_conditions" | tr ',' ' '); do
       condition_count=$((condition_count + 1))
-      occurrence="$(schedule_occurrence "$parsed_schedule" 2>/dev/null || true)"
-      [ -n "$occurrence" ] || continue
-      matched_conditions=$((matched_conditions + 1))
-      case " $due_occurrences " in *" $occurrence "*) ;; *) due_occurrences="${due_occurrences}${due_occurrences:+ }$occurrence" ;; esac
+      case "$parsed_schedule" in
+        peer-online:*|peer-offline:*|peer-type:*)
+          if grep -Fxq -- "$parsed_schedule" "$transition_file"; then
+            matched_conditions=$((matched_conditions + 1))
+            matched_event=1
+          fi
+          ;;
+        *)
+          occurrence="$(schedule_occurrence "$parsed_schedule" 2>/dev/null || true)"
+          [ -n "$occurrence" ] || continue
+          matched_conditions=$((matched_conditions + 1))
+          case " $due_occurrences " in *" $occurrence "*) ;; *) due_occurrences="${due_occurrences}${due_occurrences:+ }$occurrence" ;; esac
+          ;;
+      esac
     done
-    [ -n "$due_occurrences" ] || continue
+    [ "$matched_conditions" -gt 0 ] || continue
     case "$parsed_mode" in
       all)
         [ "$matched_conditions" -eq "$condition_count" ] || continue
-        set -- $due_occurrences
-        [ "$#" -eq 1 ] || continue
-        evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$1"
+        if [ -n "$due_occurrences" ]; then
+          set -- $due_occurrences
+          [ "$#" -eq 1 ] || continue
+          evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$1"
+        elif [ "$matched_event" = 1 ]; then
+          evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$event_occurrence"
+        fi
         ;;
       any)
         for due_occurrence in $due_occurrences; do
           evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$due_occurrence"
         done
+        if [ "$matched_event" = 1 ]; then
+          case " $due_occurrences " in
+            *" $event_occurrence "*) ;;
+            *) evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$event_occurrence" ;;
+          esac
+        fi
         ;;
     esac
   done < "$rules_tmp"
-  rm -f "$rules_tmp" "$occurrence_actions"
+  rm -f "$rules_tmp" "$occurrence_actions" "$transition_file" "$peers_snapshot_new"
   release_lock
 }
 
@@ -559,6 +687,7 @@ case "${1:-}" in
     ;;
   *)
     echo "usage: automation.sh {list|save id-or-new name action enabled mode condition... [notify]|delete id|evaluate|log}" >&2
+    echo "  action: connect|disconnect|notify; condition: once|daily|weekdays|weekly schedule or peer-online:FQDN, peer-offline:FQDN, peer-type:FQDN:P2P|Relayed" >&2
     exit 2
     ;;
 esac

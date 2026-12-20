@@ -156,6 +156,8 @@ describe("mobile WebUI", () => {
     Object.defineProperty(window, "innerHeight", { configurable: true, value: originalHeight - 280 });
     window.dispatchEvent(new Event("resize"));
     expect(document.documentElement.style.getPropertyValue("--app-shell-height")).toBe(baselineHeight);
+    expect(document.documentElement.style.getPropertyValue("--dialog-viewport-height")).toBe("");
+    expect(document.documentElement.hasAttribute("data-keyboard-open")).toBe(false);
 
     if (heightDescriptor) Object.defineProperty(window, "innerHeight", heightDescriptor);
     else delete window.innerHeight;
@@ -313,6 +315,22 @@ describe("mobile WebUI", () => {
     expect(commands.some((command) => command.endsWith("webui automation-log"))).toBe(true);
   });
 
+  it("renders peer event triggers and the notify action in automation rules", async () => {
+    window.ksu.exec = (command, _options, callbackName) => {
+      commands.push(command);
+      const stdout = command.endsWith("automation-list")
+        ? "auto-ab12cd34\tPeer relay alert\tnotify\t1\tall\tpeer-type:peer-a.example:Relayed\t0"
+        : command.endsWith("automation-log") ? "" : JSON.stringify({ daemonStatus: "Connected", peers: [] });
+      window[callbackName](0, stdout, "");
+    };
+    await mountApp();
+    await openTab("automation");
+    expect(wrapper.text()).toContain("Peer relay alert");
+    expect(wrapper.text()).toContain("连接方式变为 peer-a.example → Relayed");
+    expect(wrapper.text()).toContain("事件触发");
+    expect(wrapper.text()).toContain("通知");
+  });
+
   it("shows ten automation log entries at a time and loads the next batch", async () => {
     const logs = Array.from({ length: 12 }, (_, index) => {
       const minute = String(index).padStart(2, "0");
@@ -334,6 +352,18 @@ describe("mobile WebUI", () => {
     await history.find("button.automation-log-more").trigger("click");
     expect(history.findAll(".automation-log-row")).toHaveLength(12);
     expect(history.find("button.automation-log-more").exists()).toBe(false);
+  });
+
+  it("opens the rule sheet without auto-focusing an input or raising the keyboard", async () => {
+    await mountApp();
+    await openTab("automation");
+    await findButton("新建规则").trigger("click");
+    await nextTick();
+    await flushPromises();
+    const input = document.body.querySelector(".automation-form input");
+    expect(input).toBeTruthy();
+    expect(document.activeElement).not.toBe(input);
+    expect(document.activeElement?.tagName).not.toBe("INPUT");
   });
 
   it("creates automation rules enabled without exposing execution settings or a rule ID field", async () => {
@@ -391,6 +421,37 @@ describe("mobile WebUI", () => {
     dialog.querySelector(".automation-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushPromises();
     expect(commands.some((command) => command.endsWith("webui automation-save '' 'Work hours' 'disconnect' '1' 'any' 'daily:22:00' 'weekly:5@06:30' '1'"))).toBe(true);
+  });
+
+  it("saves peer event conditions and a notify action", async () => {
+    await mountApp();
+    await openTab("automation");
+    await findButton("新建规则").trigger("click");
+    const dialog = document.body.querySelector(".automation-sheet");
+    const form = dialog.querySelector(".automation-form");
+    const nameInput = dialog.querySelector('.automation-form input[aria-label="规则名称"]');
+    nameInput.value = "Peer relay alert";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await nextTick();
+    [...dialog.querySelectorAll(".automation-action-segmented button")].find((button) => button.textContent.includes("通知")).click();
+    await nextTick();
+    expect(dialog.querySelector(".automation-notification-field")).toBeNull();
+    const typeSelect = dialog.querySelector(".automation-condition-row select");
+    typeSelect.value = "peer-type";
+    typeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await nextTick();
+    const peerInput = dialog.querySelector('.automation-form input[aria-label="Peer 域名"]');
+    expect(peerInput).toBeTruthy();
+    peerInput.value = "peer-a.example";
+    peerInput.dispatchEvent(new Event("input", { bubbles: true }));
+    const connectionSelect = dialog.querySelector(".automation-peer-type-select");
+    connectionSelect.value = "Relayed";
+    connectionSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await nextTick();
+    expect(dialog.querySelector(".automation-preview").textContent).toContain("peer-a.example");
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(commands.some((command) => command.endsWith("webui automation-save '' 'Peer relay alert' 'notify' '1' 'all' 'peer-type:peer-a.example:Relayed' '0'"))).toBe(true);
   });
 
   it("shows a persistent progress toast while a confirmed action is pending", async () => {

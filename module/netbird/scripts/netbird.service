@@ -671,7 +671,7 @@ usage() {
   echo "usage: netbird.service {start|stop|restart|status|up|down|login|log|refresh|route|peers|version|webui}"
   echo "  log follows the client log; use log --once for the latest 200 lines."
   echo "  webui actions: status health version networks networks-select networks-append networks-deselect up down daemon-start daemon-stop automation-list automation-save automation-delete automation-log state profile-list profile-select"
-  echo "  automation-save arguments: id-or-empty name action enabled mode condition... [notify] (1-8 conditions; notify is 0 or 1)"
+  echo "  automation-save arguments: id-or-empty name action enabled mode condition... [notify] (action: connect|disconnect|notify; 1-8 time or peer conditions; notify is 0 or 1)"
   echo "  up always adds --disable-dns before your extra flags."
   echo "  peers shows per-peer connection type (P2P/Relayed), latency and traffic."
   echo "  dns {on|off|status|check} controls plain UDP/TCP DNS interception."

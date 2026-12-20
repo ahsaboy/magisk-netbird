@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
-  Activity, AlertTriangle, ArrowDownToLine, ArrowUpFromLine, CalendarClock, Check, CheckCircle2, ChevronRight,
+  Activity, AlertTriangle, ArrowDownToLine, ArrowUpFromLine, Bell, CalendarClock, Check, CheckCircle2, ChevronRight,
   CircleAlert, CircleX, Clock3, Copy, Eye, EyeOff, Globe2, Languages, ListFilter, LoaderCircle, MoreHorizontal, Network, Palette, Pencil, Plus, Power, RefreshCw,
   Route, Search, ShieldCheck, Signal, SkipForward, SlidersHorizontal, Stethoscope, Trash2, Users, Wifi, WifiOff, X
 } from "@lucide/vue";
@@ -134,7 +134,7 @@ const automationTab = ref("rules");
 const automationSearch = ref("");
 const automationRuleStatus = ref("all");
 const automationRuleAction = ref("all");
-const automationForm = ref({ id: "", name: "", action: "disconnect", conditions: [{ type: "daily", value: "22:00", weekday: 1 }], mode: "all", enabled: true, notify: false });
+const automationForm = ref({ id: "", name: "", action: "disconnect", conditions: [{ type: "daily", value: "22:00", weekday: 1, peerType: "P2P" }], mode: "all", enabled: true, notify: false });
 const automationError = ref("");
 const automationLoading = ref(false);
 const automationSavingId = ref("");
@@ -159,10 +159,14 @@ const automationRuleStats = computed(() => {
 const automationRuleMeta = computed(() => {
   const meta = new Map();
   for (const rule of automationRules.value) {
+    const eventDriven = (rule.conditions || []).some(isPeerCondition);
+    const next = nextAutomationLabel(rule);
     meta.set(rule.id, {
       summary: automationRuleSummary(rule),
       mode: automationModeLabel(rule),
-      next: nextAutomationLabel(rule)
+      eventDriven,
+      next,
+      nextLabel: !rule.enabled || eventDriven ? next : `${t("nextRun")} ${next}`
     });
   }
   return meta;
@@ -393,10 +397,17 @@ function parseLines(value, emptyLabel) {
   if (!lines.length || (lines.length === 1 && /no .* available/i.test(lines[0]))) return [emptyLabel];
   return lines.map((line) => line.replace(/^[-*]\s*/, ""));
 }
+const PEER_CONDITION_TYPES = ["peer-online", "peer-offline", "peer-type"];
+function isPeerCondition(condition) { return PEER_CONDITION_TYPES.includes(condition?.type); }
 function parseScheduleCondition(schedule) {
   const [type, value] = schedule.includes(":") ? [schedule.slice(0, schedule.indexOf(":")), schedule.slice(schedule.indexOf(":") + 1)] : ["daily", "22:00"];
-  if (type === "weekly") return { type, weekday: Number(value.slice(0, value.indexOf("@")) || 1), value: value.slice(value.indexOf("@") + 1) };
-  return { type, weekday: 1, value };
+  if (type === "peer-type") {
+    const cut = value.lastIndexOf(":");
+    return { type, weekday: 1, value: cut >= 0 ? value.slice(0, cut) : value, peerType: cut >= 0 ? value.slice(cut + 1) : "P2P" };
+  }
+  if (type === "peer-online" || type === "peer-offline") return { type, weekday: 1, value, peerType: "P2P" };
+  if (type === "weekly") return { type, weekday: Number(value.slice(0, value.indexOf("@")) || 1), value: value.slice(value.indexOf("@") + 1), peerType: "P2P" };
+  return { type, weekday: 1, value, peerType: "P2P" };
 }
 function parseAutomationRules(output) {
   return String(output || "").split(/\r?\n/).filter(Boolean).map((line) => {
@@ -416,13 +427,14 @@ function parseAutomationLog(output) {
 function automationSchedule(condition) {
   if (condition.type === "once") return `once:${condition.value}`;
   if (condition.type === "weekly") return `weekly:${condition.weekday || 1}@${condition.value}`;
+  if (condition.type === "peer-type") return `peer-type:${condition.value}:${condition.peerType || "P2P"}`;
   return `${condition.type}:${condition.value}`;
 }
 function localDateTimeValue() {
   const local = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString();
   return `${local.slice(0, 10)}T22:00`;
 }
-function newAutomationCondition() { return { type: "daily", value: "22:00", weekday: 1 }; }
+function newAutomationCondition() { return { type: "daily", value: "22:00", weekday: 1, peerType: "P2P" }; }
 function defaultAutomationForm() {
   return { id: "", name: "", action: "disconnect", conditions: [newAutomationCondition()], mode: "all", enabled: true, notify: false };
 }
@@ -437,13 +449,23 @@ function removeAutomationCondition(index) {
   if (automationForm.value.conditions.length > 1) automationForm.value.conditions.splice(index, 1);
 }
 function scheduleChanged(condition) {
+  if (isPeerCondition(condition)) {
+    if (!/^[A-Za-z0-9._-]*$/.test(String(condition.value || ""))) condition.value = "";
+    if (!condition.peerType) condition.peerType = "P2P";
+    return;
+  }
   if (condition.type === "once" && !/^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/.test(condition.value)) condition.value = localDateTimeValue();
   else if (condition.type !== "once" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(condition.value)) condition.value = "22:00";
 }
 function conditionLabel(condition) {
   if (condition.type === "once") return `${t("once")} ${String(condition.value || "").replace("T", " ")}`;
   if (condition.type === "weekly") return `${t("weekly")} ${t(`weekday${condition.weekday || 1}`)} ${condition.value}`;
+  if (condition.type === "peer-online" || condition.type === "peer-offline") return `${t(condition.type === "peer-online" ? "peerOnline" : "peerOffline")} ${condition.value}`;
+  if (condition.type === "peer-type") return `${t("peerType")} ${condition.value} → ${condition.peerType || "P2P"}`;
   return `${t(condition.type)} ${condition.value}`;
+}
+function automationActionLabel(action) {
+  return ({ connect: t("btnUp"), disconnect: t("btnDown"), notify: t("notifyAction") })[action] || action;
 }
 function automationRuleSummary(rule) {
   const conditions = rule.conditions || [];
@@ -459,6 +481,7 @@ function formatAutomationDate(value) {
   return automationDateFormatter.value.format(date);
 }
 function nextConditionDate(condition, now = new Date()) {
+  if (isPeerCondition(condition)) return null;
   const value = String(condition.value || "");
   const time = condition.type === "once" ? value.slice(11) : value;
   const [hour, minute] = time.split(":").map(Number);
@@ -495,11 +518,12 @@ function nextConditionDate(condition, now = new Date()) {
 function nextAutomationExecution(rule) {
   if (!rule.enabled) return null;
   const conditions = rule.conditions || [];
-  if (conditions.length !== 1) return null;
+  if (conditions.length !== 1 || isPeerCondition(conditions[0])) return null;
   return nextConditionDate(conditions[0]);
 }
 function nextAutomationLabel(rule) {
   if (!rule.enabled) return t("disabled");
+  if ((rule.conditions || []).some(isPeerCondition)) return t("eventTriggered");
   const next = nextAutomationExecution(rule);
   return next ? formatAutomationDate(next.toISOString()) : t("multipleSchedules");
 }
@@ -528,12 +552,14 @@ function automationFormArgs(form) {
 }
 function validAutomationForm(form) {
   const validConditions = form.conditions.length > 0 && form.conditions.length <= 8 && form.conditions.every((condition) => {
+    if (condition.type === "peer-online" || condition.type === "peer-offline") return /^[A-Za-z0-9._-]{1,192}$/.test(String(condition.value || ""));
+    if (condition.type === "peer-type") return /^[A-Za-z0-9._-]{1,192}$/.test(String(condition.value || "")) && ["P2P", "Relayed"].includes(condition.peerType);
     const validValue = condition.type === "once"
       ? /^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$/.test(condition.value)
       : /^([01]\d|2[0-3]):[0-5]\d$/.test(condition.value);
     return validValue && ["once", "daily", "weekdays", "weekly"].includes(condition.type);
   });
-  return form.name.trim() && form.name.length <= 192 && ["connect", "disconnect"].includes(form.action) && validConditions && ["all", "any"].includes(form.mode);
+  return form.name.trim() && form.name.length <= 192 && ["connect", "disconnect", "notify"].includes(form.action) && validConditions && ["all", "any"].includes(form.mode);
 }
 function openAutomationDialog(rule = null, duplicate = false) {
   const form = rule ? cloneAutomationRule(rule) : defaultAutomationForm();
@@ -771,28 +797,10 @@ function handleTouchEnd(event) {
 let networksPrefetchCancel = null;
 let viewportResizeHandler = null;
 let pageLoadTimer = 0;
-let visualViewportHandler = null;
 let focusInHandler = null;
-let keyboardViewportFrame = 0;
 let dialogFocusTimer = 0;
-let keyboardBaselineHeight = 0;
-function syncKeyboardViewport() {
-  if (keyboardViewportFrame) return;
-  keyboardViewportFrame = window.requestAnimationFrame(() => {
-    keyboardViewportFrame = 0;
-    const visualViewport = window.visualViewport;
-    const viewportHeight = visualViewport?.height || window.innerHeight;
-    const viewportTop = visualViewport?.offsetTop || 0;
-    const keyboardHeight = Math.max(0, keyboardBaselineHeight - viewportHeight - viewportTop);
-    const keyboardOpen = window.innerWidth <= 900 && keyboardHeight >= 120;
-    document.documentElement.style.setProperty("--dialog-viewport-height", `${Math.max(1, viewportHeight)}px`);
-    document.documentElement.style.setProperty("--dialog-viewport-top", `${Math.max(0, viewportTop)}px`);
-    document.documentElement.style.setProperty("--keyboard-height", `${keyboardHeight}px`);
-    document.documentElement.toggleAttribute("data-keyboard-open", keyboardOpen);
-  });
-}
 function revealFocusedDialogField(target) {
-  if (!(target instanceof HTMLElement)) return;
+  if (!(target instanceof HTMLElement) || !target.isConnected) return;
   const panel = target.closest(".dialog-panel, .sheet-panel");
   if (!panel) return;
   const scrollContainer = target.closest(".automation-form-body") || panel;
@@ -813,38 +821,34 @@ function handleDialogFocus(event) {
   const target = event.target;
   if (!(target instanceof HTMLElement) || !target.closest(".dialog-panel input, .dialog-panel textarea, .dialog-panel select, .sheet-panel input, .sheet-panel textarea, .sheet-panel select")) return;
   window.clearTimeout(dialogFocusTimer);
-  // The visual viewport reports its final height after the keyboard animation;
-  // reveal once now and once after that resize so both Android WebView paths
-  // keep the focused control above the keyboard.
-  window.requestAnimationFrame(() => revealFocusedDialogField(target));
-  dialogFocusTimer = window.setTimeout(() => revealFocusedDialogField(target), 180);
+  // Let the WebView resize the layout for the keyboard natively, then scroll
+  // only the form body if the focused field is still out of view. The page
+  // shell height stays fixed, so nothing else in the page is lifted.
+  dialogFocusTimer = window.setTimeout(() => revealFocusedDialogField(target), 280);
 }
 onMounted(() => {
   nativeViewTransitions.value = typeof document.startViewTransition === "function" && !(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false);
   load("status", true);
-  keyboardBaselineHeight = window.innerHeight;
   let stableHeight = window.innerHeight;
   let stableWidth = window.innerWidth;
+  let appliedShellHeight = 0;
   viewportResizeHandler = () => {
     const width = window.innerWidth;
     const height = window.innerHeight;
     if (width !== stableWidth) {
       stableWidth = width;
       stableHeight = height;
-      keyboardBaselineHeight = height;
     } else if (height > stableHeight) {
       stableHeight = height;
-      if (!document.documentElement.hasAttribute("data-keyboard-open")) keyboardBaselineHeight = height;
     }
-    document.documentElement.style.setProperty("--app-shell-height", `${stableHeight}px`);
-    syncKeyboardViewport();
+    if (stableHeight !== appliedShellHeight) {
+      appliedShellHeight = stableHeight;
+      document.documentElement.style.setProperty("--app-shell-height", `${stableHeight}px`);
+    }
   };
-  visualViewportHandler = syncKeyboardViewport;
   focusInHandler = handleDialogFocus;
   viewportResizeHandler();
   window.addEventListener("resize", viewportResizeHandler);
-  window.visualViewport?.addEventListener("resize", visualViewportHandler);
-  window.visualViewport?.addEventListener("scroll", visualViewportHandler);
   document.addEventListener("focusin", focusInHandler);
   // Warm the Networks list in the background so the first tab switch is
   // instant. Only when the daemon is actually running (a prefetch against a
@@ -866,18 +870,9 @@ onUnmounted(() => {
   window.clearTimeout(pageLoadTimer);
   window.clearTimeout(noticeTimer);
   window.clearTimeout(dialogFocusTimer);
-  if (keyboardViewportFrame) window.cancelAnimationFrame(keyboardViewportFrame);
   if (viewportResizeHandler) window.removeEventListener("resize", viewportResizeHandler);
-  if (visualViewportHandler) {
-    window.visualViewport?.removeEventListener("resize", visualViewportHandler);
-    window.visualViewport?.removeEventListener("scroll", visualViewportHandler);
-  }
   if (focusInHandler) document.removeEventListener("focusin", focusInHandler);
   document.documentElement.style.removeProperty("--app-shell-height");
-  document.documentElement.style.removeProperty("--dialog-viewport-height");
-  document.documentElement.style.removeProperty("--dialog-viewport-top");
-  document.documentElement.style.removeProperty("--keyboard-height");
-  document.documentElement.removeAttribute("data-keyboard-open");
   document.documentElement.removeAttribute("data-page-direction");
   document.documentElement.classList.remove("is-native-view-transitioning");
 });
@@ -1090,7 +1085,7 @@ onUnmounted(() => {
                 <label class="automation-search"><Search :size="15" /><input v-model="automationSearch" type="search" :placeholder="t('searchRules')" :aria-label="t('searchRules')"></label>
                 <div class="automation-filter-row">
                   <select v-model="automationRuleStatus" :aria-label="t('filterStatus')"><option value="all">{{ t('allStatuses') }}</option><option value="enabled">{{ t('enabledOnly') }}</option><option value="disabled">{{ t('disabledOnly') }}</option></select>
-                  <select v-model="automationRuleAction" :aria-label="t('filterAction')"><option value="all">{{ t('allActions') }}</option><option value="connect">{{ t('btnUp') }}</option><option value="disconnect">{{ t('btnDown') }}</option></select>
+                  <select v-model="automationRuleAction" :aria-label="t('filterAction')"><option value="all">{{ t('allActions') }}</option><option value="connect">{{ t('btnUp') }}</option><option value="disconnect">{{ t('btnDown') }}</option><option value="notify">{{ t('notifyAction') }}</option></select>
                 </div>
               </div>
 
@@ -1100,11 +1095,11 @@ onUnmounted(() => {
               <div v-else-if="!filteredAutomationRules.length" class="automation-empty"><div class="empty-icon"><Search :size="18" /></div><strong>{{ t('noRuleMatches') }}</strong><p>{{ t('clearRuleFilters') }}</p></div>
               <div v-else class="automation-rule-list">
                 <article v-for="rule in filteredAutomationRules" :key="rule.id" class="automation-rule-item">
-                  <div class="automation-rule-icon" :class="rule.action === 'connect' ? 'is-connect' : 'is-disconnect'"><component :is="rule.action === 'connect' ? RefreshCw : WifiOff" :size="18" /></div>
+                  <div class="automation-rule-icon" :class="rule.action === 'connect' ? 'is-connect' : rule.action === 'notify' ? 'is-notify' : 'is-disconnect'"><component :is="rule.action === 'connect' ? RefreshCw : rule.action === 'notify' ? Bell : WifiOff" :size="18" /></div>
                   <div class="automation-rule-copy">
                     <div class="automation-rule-title"><strong>{{ rule.name }}</strong><Badge variant="outline" :class="rule.enabled ? 'automation-badge-enabled' : 'automation-badge-disabled'">{{ rule.enabled ? t('enabled') : t('disabled') }}</Badge></div>
                     <span>{{ automationRuleMeta.get(rule.id)?.summary }}</span>
-                    <small>{{ automationRuleMeta.get(rule.id)?.mode }} · {{ t('nextRun') }} {{ automationRuleMeta.get(rule.id)?.next }}</small>
+                    <small>{{ automationRuleMeta.get(rule.id)?.mode }} · {{ automationRuleMeta.get(rule.id)?.nextLabel }}</small>
                   </div>
                   <Switch :model-value="rule.enabled" :disabled="automationLoading || automationSavingId === rule.id" :aria-label="`${t('enabled')}: ${rule.name}`" @update:model-value="toggleAutomationRule(rule, $event)" />
                   <DropdownMenuRoot>
@@ -1128,7 +1123,7 @@ onUnmounted(() => {
               <div class="automation-log-toolbar">
                 <div class="automation-filter-row">
                   <select v-model="automationFilterRule" :aria-label="t('filterRule')"><option value="all">{{ t('allRules') }}</option><option v-for="rule in automationRules" :key="rule.id" :value="rule.id">{{ rule.name }}</option></select>
-                  <select v-model="automationFilterAction" :aria-label="t('filterAction')"><option value="all">{{ t('allActions') }}</option><option value="connect">{{ t('btnUp') }}</option><option value="disconnect">{{ t('btnDown') }}</option></select>
+                  <select v-model="automationFilterAction" :aria-label="t('filterAction')"><option value="all">{{ t('allActions') }}</option><option value="connect">{{ t('btnUp') }}</option><option value="disconnect">{{ t('btnDown') }}</option><option value="notify">{{ t('notifyAction') }}</option></select>
                   <select v-model="automationFilterEvent" :aria-label="t('filterResult')"><option value="all">{{ t('allResults') }}</option><option value="success">{{ t('eventSuccess') }}</option><option value="skipped">{{ t('eventSkipped') }}</option><option value="failed">{{ t('eventFailed') }}</option><option value="conflict">{{ t('eventConflict') }}</option><option value="started">{{ t('eventStarted') }}</option></select>
                 </div>
               </div>
@@ -1136,7 +1131,7 @@ onUnmounted(() => {
               <div v-else class="automation-log-list">
                 <button v-for="(entry, index) in displayedAutomationLogs" :key="`${entry.key}-${index}`" type="button" class="automation-log-row" @click="showAutomationLog(entry)">
                   <span class="automation-log-icon" :class="`is-${entry.event}`"><component :is="automationEventIcon(entry.event)" :size="16" /></span>
-                  <span class="automation-log-copy"><strong>{{ automationEventLabel(entry.event) }}</strong><span>{{ automationRuleName(entry.rule) }} · {{ entry.action === 'connect' ? t('btnUp') : t('btnDown') }}</span></span>
+                  <span class="automation-log-copy"><strong>{{ automationEventLabel(entry.event) }}</strong><span>{{ automationRuleName(entry.rule) }} · {{ automationActionLabel(entry.action) }}</span></span>
                   <span class="automation-log-time">{{ formatAutomationDate(entry.ts) }}<ChevronRight :size="15" /></span>
                 </button>
                 <Button v-if="displayedAutomationLogs.length < visibleAutomationLogs.length" variant="outline" size="sm" class="automation-log-more" @click="automationLogLimit += automationLogPageSize">{{ t('loadMore') }}</Button>
@@ -1182,8 +1177,8 @@ onUnmounted(() => {
           <div class="automation-form-section">
             <div class="automation-form-section-heading"><div><span>{{ t('basicSettings') }}</span><small>{{ t('basicSettingsHint') }}</small></div></div>
             <label class="automation-field"><span>{{ t('ruleName') }}</span><input v-model="automationForm.name" maxlength="192" :placeholder="t('ruleNamePlaceholder')" required :aria-label="t('ruleName')"></label>
-            <div class="automation-field"><span>{{ t('action') }}</span><div class="automation-segmented"><button type="button" :class="{ 'is-selected': automationForm.action === 'connect' }" @click="automationForm.action = 'connect'"><RefreshCw :size="15" />{{ t('btnUp') }}</button><button type="button" :class="{ 'is-selected': automationForm.action === 'disconnect' }" @click="automationForm.action = 'disconnect'"><WifiOff :size="15" />{{ t('btnDown') }}</button></div></div>
-            <div class="automation-field automation-notification-field"><span>{{ t('notificationReminder') }}</span><div class="automation-notification-control"><Switch v-model="automationForm.notify" :aria-label="t('notificationReminder')" /><small>{{ t('notificationReminderHint') }}</small></div></div>
+            <div class="automation-field"><span>{{ t('action') }}</span><div class="automation-segmented automation-action-segmented"><button type="button" :class="{ 'is-selected': automationForm.action === 'connect' }" @click="automationForm.action = 'connect'"><RefreshCw :size="15" />{{ t('btnUp') }}</button><button type="button" :class="{ 'is-selected': automationForm.action === 'disconnect' }" @click="automationForm.action = 'disconnect'"><WifiOff :size="15" />{{ t('btnDown') }}</button><button type="button" :class="{ 'is-selected': automationForm.action === 'notify' }" @click="automationForm.action = 'notify'"><Bell :size="15" />{{ t('notifyAction') }}</button></div></div>
+            <div v-if="automationForm.action !== 'notify'" class="automation-field automation-notification-field"><span>{{ t('notificationReminder') }}</span><div class="automation-notification-control"><Switch v-model="automationForm.notify" :aria-label="t('notificationReminder')" /><small>{{ t('notificationReminderHint') }}</small></div></div>
           </div>
           <div class="automation-form-section">
             <div class="automation-form-section-heading"><div><span>{{ t('conditionSettings') }}</span><small>{{ t('conditionSettingsHint') }}</small></div></div>
@@ -1192,9 +1187,13 @@ onUnmounted(() => {
               <div v-for="(condition, index) in automationForm.conditions" :key="index" class="automation-condition-item">
                 <div class="automation-condition-label"><span>{{ t('condition') }} {{ index + 1 }}</span><Button v-if="automationForm.conditions.length > 1" type="button" variant="ghost" size="icon" :aria-label="t('removeCondition')" :title="t('removeCondition')" @click="removeAutomationCondition(index)"><X :size="14" /></Button></div>
                 <div class="automation-condition-row">
-                  <select v-model="condition.type" :aria-label="`${t('condition')} ${index + 1}`" @change="scheduleChanged(condition)"><option value="once">{{ t('once') }}</option><option value="daily">{{ t('daily') }}</option><option value="weekdays">{{ t('weekdays') }}</option><option value="weekly">{{ t('weekly') }}</option></select>
+                  <select v-model="condition.type" :aria-label="`${t('condition')} ${index + 1}`" @change="scheduleChanged(condition)"><option value="once">{{ t('once') }}</option><option value="daily">{{ t('daily') }}</option><option value="weekdays">{{ t('weekdays') }}</option><option value="weekly">{{ t('weekly') }}</option><option value="peer-online">{{ t('peerOnline') }}</option><option value="peer-offline">{{ t('peerOffline') }}</option><option value="peer-type">{{ t('peerType') }}</option></select>
                   <select v-if="condition.type === 'weekly'" v-model.number="condition.weekday" class="automation-weekday-select" :aria-label="t('weekday')"><option v-for="day in 7" :key="day" :value="day">{{ t(`weekday${day}`) }}</option></select>
-                  <input v-model="condition.value" :type="condition.type === 'once' ? 'datetime-local' : 'time'" required :aria-label="t('scheduledTime')">
+                  <template v-if="isPeerCondition(condition)">
+                    <input v-model.trim="condition.value" type="text" maxlength="192" class="automation-peer-input" :placeholder="t('peerFqdnPlaceholder')" :aria-label="t('peerFqdn')" required>
+                    <select v-if="condition.type === 'peer-type'" v-model="condition.peerType" class="automation-peer-type-select" :aria-label="t('connectionType')"><option value="P2P">P2P</option><option value="Relayed">Relayed</option></select>
+                  </template>
+                  <input v-else v-model="condition.value" :type="condition.type === 'once' ? 'datetime-local' : 'time'" required :aria-label="t('scheduledTime')">
                 </div>
               </div>
             </div>
@@ -1213,7 +1212,7 @@ onUnmounted(() => {
         <DialogHeader><DialogTitle>{{ t('executionDetails') }}</DialogTitle><DialogDescription>{{ selectedAutomationLog ? automationRuleName(selectedAutomationLog.rule) : '' }}</DialogDescription></DialogHeader>
         <div v-if="selectedAutomationLog" class="automation-detail-list">
           <div class="automation-detail-status" :class="`is-${selectedAutomationLog.event}`"><component :is="automationEventIcon(selectedAutomationLog.event)" :size="18" /><strong>{{ automationEventLabel(selectedAutomationLog.event) }}</strong></div>
-          <div class="detail-row"><span>{{ t('action') }}</span><strong>{{ selectedAutomationLog.action === 'connect' ? t('btnUp') : t('btnDown') }}</strong></div>
+          <div class="detail-row"><span>{{ t('action') }}</span><strong>{{ automationActionLabel(selectedAutomationLog.action) }}</strong></div>
           <div class="detail-row"><span>{{ t('recordedAt') }}</span><strong>{{ selectedAutomationLog.ts }}</strong></div>
           <div class="detail-row"><span>{{ t('scheduledAt') }}</span><strong>{{ selectedAutomationLog.key?.replace(/^.*:/, '') || '-' }}</strong></div>
           <div class="detail-row"><span>{{ t('ruleId') }}</span><strong>{{ selectedAutomationLog.rule }}</strong></div>

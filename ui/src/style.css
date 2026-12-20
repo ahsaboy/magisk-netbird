@@ -379,13 +379,11 @@ button { touch-action: manipulation; }
   .peer-heading-actions { gap: 5px; }
   .peer-filter-trigger, .peer-refresh-trigger { width: 34px; height: 34px; }
 }
-.dialog-overlay { position: fixed; z-index: 50; inset: 0; width: 100%; height: var(--dialog-viewport-height, 100dvh); background: rgb(0 0 0 / 42%); transition: height 220ms ease, top 220ms ease; }
-.dialog-panel { position: fixed; z-index: 51; top: 50%; left: 50%; width: calc(100% - 32px); max-width: 384px; max-height: min(calc(100dvh - 32px), calc(var(--dialog-viewport-height, 100dvh) - 32px)); overflow: auto; overscroll-behavior: contain; scroll-padding-block: 16px; padding: 20px; transform: translate(-50%, -50%); border: 1px solid var(--border); border-radius: var(--radius); outline: none; background: var(--card); color: var(--card-foreground); box-shadow: 0 8px 24px rgb(0 0 0 / 12%); scrollbar-gutter: stable; transition: top 240ms cubic-bezier(.22, .61, .36, 1), max-height 240ms cubic-bezier(.22, .61, .36, 1), transform 240ms cubic-bezier(.22, .61, .36, 1), border-radius 240ms ease; will-change: top, max-height, transform; }
-:root[data-keyboard-open] .dialog-overlay { top: var(--dialog-viewport-top, 0px); }
-:root[data-keyboard-open] .dialog-panel { top: max(10px, calc(var(--dialog-viewport-top, 0px) + 10px)); max-height: calc(var(--dialog-viewport-height, 100dvh) - 20px); transform: translateX(-50%); }
+.dialog-overlay { position: fixed; z-index: 50; inset: 0; width: 100%; height: 100dvh; background: rgb(0 0 0 / 42%); }
+.dialog-panel { position: fixed; z-index: 51; top: 50%; left: 50%; width: calc(100% - 32px); max-width: 384px; max-height: calc(100dvh - 32px); overflow: auto; overscroll-behavior: contain; scroll-padding-block: 16px; padding: 20px; transform: translate(-50%, -50%); border: 1px solid var(--border); border-radius: var(--radius); outline: none; background: var(--card); color: var(--card-foreground); box-shadow: 0 8px 24px rgb(0 0 0 / 12%); scrollbar-gutter: stable; }
 .sheet-overlay { position: fixed; z-index: 50; inset: 0; background: rgb(0 0 0 / 42%); opacity: 0; transition: opacity 220ms ease; }
 .sheet-overlay[data-state="open"] { opacity: 1; }
-.sheet-panel { position: fixed; z-index: 51; right: auto; bottom: 0; left: 50%; display: flex; width: min(100%, 560px); max-height: min(92dvh, calc(var(--dialog-viewport-height, 100dvh) - 8px)); min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid var(--border); border-bottom: 0; border-radius: 18px 18px 0 0; outline: none; background: var(--card); color: var(--card-foreground); box-shadow: 0 -8px 28px rgb(0 0 0 / 14%); transform: translate3d(-50%, 100%, 0); transition: transform 260ms cubic-bezier(.22, .61, .36, 1); }
+.sheet-panel { position: fixed; z-index: 51; right: auto; bottom: 0; left: 50%; display: flex; width: min(100%, 560px); max-height: 92dvh; min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid var(--border); border-bottom: 0; border-radius: 18px 18px 0 0; outline: none; background: var(--card); color: var(--card-foreground); box-shadow: 0 -8px 28px rgb(0 0 0 / 14%); transform: translate3d(-50%, 100%, 0); transition: transform 260ms cubic-bezier(.22, .61, .36, 1); }
 .sheet-panel[data-state="open"] { transform: translate3d(-50%, var(--drawer-swipe-movement-y, 0px), 0); }
 .sheet-panel[data-state="closed"] { transform: translate3d(-50%, calc(100% + var(--drawer-swipe-movement-y, 0px)), 0); }
 @starting-style { .sheet-panel[data-state="open"] { transform: translate3d(-50%, 100%, 0); } }
@@ -393,7 +391,6 @@ button { touch-action: manipulation; }
 .sheet-handle { display: block; width: 38px; height: 4px; border-radius: 999px; background: var(--border); }
 .sheet-close { position: absolute; top: 14px; right: 14px; display: grid; width: 30px; height: 30px; place-items: center; border: 0; border-radius: 9px; background: transparent; color: var(--muted-foreground); }
 .sheet-close:hover { background: var(--muted); color: var(--foreground); }
-:root[data-keyboard-open] .sheet-panel { max-height: calc(var(--dialog-viewport-height, 100dvh) - 8px); }
 .dialog-close { position: absolute; top: 12px; right: 12px; display: grid; width: 30px; height: 30px; place-items: center; border: 0; border-radius: 9px; background: transparent; color: var(--muted-foreground); }
 .dialog-close:hover { background: var(--muted); color: var(--foreground); }
 .dialog-header { display: grid; gap: 6px; padding-right: 28px; }
@@ -430,6 +427,7 @@ button { touch-action: manipulation; }
 .automation-rule-icon { display: grid; width: 34px; height: 34px; flex: 0 0 auto; place-items: center; border-radius: 8px; }
 .automation-rule-icon.is-connect { background: color-mix(in oklab, var(--primary) 13%, var(--card)); color: var(--primary); }
 .automation-rule-icon.is-disconnect { background: color-mix(in oklab, var(--accent) 38%, var(--card)); color: var(--accent-foreground); }
+.automation-rule-icon.is-notify { background: var(--secondary); color: var(--secondary-foreground); }
 .automation-rule-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 3px; }
 .automation-rule-title { display: flex; min-width: 0; align-items: center; gap: 7px; }
 .automation-rule-title strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
@@ -468,7 +466,7 @@ button { touch-action: manipulation; }
 .automation-log-copy span, .automation-log-time { color: var(--muted-foreground); font-size: 10px; overflow-wrap: anywhere; }
 .automation-log-time { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; text-align: right; }
 .automation-log-more { width: 100%; margin-top: 2px; }
-.automation-sheet { height: min(92dvh, calc(var(--dialog-viewport-height, 100dvh) - 8px)); padding: 0 16px max(16px, env(safe-area-inset-bottom)); }
+.automation-sheet { height: 92dvh; padding: 0 16px max(16px, env(safe-area-inset-bottom)); }
 .automation-sheet .dialog-header { flex: 0 0 auto; padding-top: 6px; }
 .automation-sheet .automation-form { display: flex; min-height: 0; flex: 1 1 auto; flex-direction: column; }
 .automation-sheet-footer { position: static; z-index: 2; flex: 0 0 auto; margin-top: 0; padding-top: 12px; background: linear-gradient(to bottom, color-mix(in oklab, var(--card) 0%, transparent), var(--card) 12px); }
@@ -485,6 +483,7 @@ button { touch-action: manipulation; }
 .automation-field > input, .automation-field > select, .automation-condition-row input, .automation-condition-row select { width: 100%; min-width: 0; min-height: 40px; padding: 8px 10px; border: 1px solid var(--input); border-radius: 7px; outline: 0; background: var(--background); color: var(--foreground); font-size: 12px; }
 .automation-field > input:focus, .automation-field > select:focus, .automation-condition-row input:focus, .automation-condition-row select:focus { border-color: var(--ring); box-shadow: 0 0 0 2px color-mix(in oklab, var(--ring) 22%, transparent); }
 .automation-segmented { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 7px; background: var(--muted); }
+.automation-segmented.automation-action-segmented { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .automation-segmented button { display: flex; min-height: 36px; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 5px; background: transparent; color: var(--muted-foreground); font-size: 11px; font-weight: 650; }
 .automation-segmented button.is-selected { background: var(--card); color: var(--primary); }
 .automation-condition-list { display: grid; gap: 9px; }
@@ -493,6 +492,7 @@ button { touch-action: manipulation; }
 .automation-condition-label button { width: 28px; height: 28px; }
 .automation-condition-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 7px; }
 .automation-condition-row:has(.automation-weekday-select) { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1.15fr); }
+.automation-condition-row:has(.automation-peer-type-select) { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, .72fr); }
 .automation-condition-row select, .automation-condition-row input { min-height: 38px; padding: 7px 8px; background: var(--card); font-size: 11px; }
 .automation-add-condition { justify-self: start; }
 .automation-preview { display: grid; gap: 3px; padding: 9px 10px; border-left: 3px solid var(--primary); background: color-mix(in oklab, var(--secondary) 55%, var(--card)); }
