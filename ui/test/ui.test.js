@@ -21,6 +21,8 @@ beforeEach(() => {
         stdout = JSON.stringify({
           daemonStatus: "running",
           netbirdIp: "100.64.0.2",
+          management: { url: "https://api.netbird.io:443", connected: true },
+          signal: { connected: true },
           peers: [{
             fqdn: "relay.example", netbirdIp: "100.64.0.3", status: "Connected",
             connectionType: "P2P", latency: "10 ms", transferReceived: 1024,
@@ -49,6 +51,8 @@ afterEach(() => {
   wrapper?.unmount();
   wrapper = undefined;
   document.body.querySelectorAll(".dialog-overlay").forEach((element) => element.remove());
+  delete window.ksu_download;
+  delete navigator.clipboard;
   vi.restoreAllMocks();
 });
 
@@ -90,6 +94,49 @@ describe("mobile WebUI", () => {
     expect(settings.text()).toContain("交回原系统 DNS");
     expect(settings.text()).toContain("私人 DNS（自动）");
   });
+  it("masks the management URL and toggles it with the small button", async () => {
+    await mountApp();
+    const row = wrapper.get('[data-testid="management-url-row"]');
+    expect(row.text()).toContain("管理地址");
+    expect(row.text()).toContain("***");
+    expect(row.text()).not.toContain("api.netbird.io");
+    const toggle = row.get('[data-testid="management-url-toggle"]');
+    expect(toggle.attributes("aria-label")).toBe("查看管理地址");
+    expect(toggle.attributes("aria-pressed")).toBe("false");
+    await toggle.trigger("click");
+    expect(row.text()).toContain("https://api.netbird.io:443");
+    expect(row.text()).not.toContain("***");
+    expect(toggle.attributes("aria-label")).toBe("隐藏管理地址");
+    expect(toggle.attributes("aria-pressed")).toBe("true");
+    await toggle.trigger("click");
+    expect(row.text()).toContain("***");
+  });
+
+  it("opens the management URL externally in both hidden and visible states", async () => {
+    const openExternal = vi.fn();
+    window.ksu_download = { openExternal };
+    await mountApp();
+    const row = wrapper.get('[data-testid="management-url-row"]');
+    await row.get('[data-testid="management-url-link"]').trigger("click");
+    expect(openExternal).toHaveBeenCalledTimes(1);
+    expect(openExternal).toHaveBeenLastCalledWith("https://api.netbird.io:443");
+    await row.get('[data-testid="management-url-toggle"]').trigger("click");
+    await row.get('[data-testid="management-url-link"]').trigger("click");
+    expect(openExternal).toHaveBeenCalledTimes(2);
+  });
+
+  it("copies the management URL when external opening is unavailable", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    vi.spyOn(window, "open").mockReturnValue(null);
+    await mountApp();
+    const row = wrapper.get('[data-testid="management-url-row"]');
+    await row.get('[data-testid="management-url-link"]').trigger("click");
+    await flushPromises();
+    expect(writeText).toHaveBeenCalledWith("https://api.netbird.io:443");
+    expect(wrapper.text()).toContain("管理地址已复制");
+  });
+
   it("renders the local NetBird wordmark and five mobile destinations", async () => {
     await mountApp();
     expect(wrapper.get(".brand-mark svg").attributes("viewBox")).toBe("0 0 40 23");

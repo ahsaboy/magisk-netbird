@@ -183,6 +183,14 @@ button { touch-action: manipulation; }
 .detail-row:last-child { border-bottom: 0; }
 .detail-row span { flex: 0 0 auto; color: var(--muted-foreground); }
 .detail-row strong { min-width: 0; overflow-wrap: anywhere; text-align: right; font-weight: 600; }
+.detail-row-url { align-items: center; }
+.management-url-control { display: flex; min-width: 0; align-items: center; justify-content: flex-end; gap: 5px; }
+.management-url-link { min-width: 0; padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; font-weight: 600; text-align: right; overflow-wrap: anywhere; text-decoration: underline; text-decoration-color: color-mix(in oklab, currentColor 35%, transparent); text-underline-offset: 2px; cursor: pointer; }
+.management-url-link:hover { color: var(--primary); text-decoration-color: currentColor; }
+.management-url-link.is-hidden { color: var(--muted-foreground); letter-spacing: 0.06em; text-decoration: none; }
+.management-url-link:focus-visible, .management-url-toggle:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.management-url-toggle { display: inline-grid; width: 23px; height: 23px; flex: 0 0 auto; place-items: center; padding: 0; border: 1px solid var(--border); border-radius: 7px; background: transparent; color: var(--muted-foreground); cursor: pointer; }
+.management-url-toggle:hover { border-color: var(--primary); color: var(--primary); }
 .action-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .action-grid button { white-space: normal; }
 .empty-state { display: flex; min-height: 112px; align-items: center; justify-content: center; flex-direction: column; gap: 9px; color: var(--muted-foreground); text-align: center; }

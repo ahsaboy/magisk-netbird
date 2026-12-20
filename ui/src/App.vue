@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   Activity, AlertTriangle, ArrowDownToLine, ArrowUpFromLine, CalendarClock, Check, CheckCircle2, ChevronRight,
-  CircleAlert, CircleX, Clock3, Copy, Globe2, Languages, ListFilter, LoaderCircle, MoreHorizontal, Network, Palette, Pencil, Plus, Power, RefreshCw,
+  CircleAlert, CircleX, Clock3, Copy, Eye, EyeOff, Globe2, Languages, ListFilter, LoaderCircle, MoreHorizontal, Network, Palette, Pencil, Plus, Power, RefreshCw,
   Route, Search, ShieldCheck, Signal, SkipForward, SlidersHorizontal, Stethoscope, Trash2, Users, Wifi, WifiOff, X
 } from "@lucide/vue";
 import {
@@ -89,7 +89,12 @@ const notice = ref("");
 const noticeType = ref("success");
 let noticeTimer = 0;
 const lastLoaded = new Map();
-const model = ref({ daemon: "error", connection: "-", fqdn: "-", ip: "-", ipv6: "-", management: "-", signal: "-", interfaceType: "-", port: "-", version: "-", total: "-", connected: "-", peers: [] });
+const model = ref({ daemon: "error", connection: "-", fqdn: "-", ip: "-", ipv6: "-", management: "-", managementUrl: "-", signal: "-", interfaceType: "-", port: "-", version: "-", total: "-", connected: "-", peers: [] });
+const managementUrlVisible = ref(false);
+const managementUrlTarget = computed(() => {
+  const value = String(model.value.managementUrl ?? "").trim();
+  return /^https?:\/\//i.test(value) ? value : "";
+});
 const networkItems = ref([]);
 const networksError = ref("");
 const diagnosticItems = ref([]);
@@ -228,6 +233,57 @@ function connectionText(value) {
   if (normalized.includes("connected") || normalized === "online") return t("connected");
   if (normalized.includes("connecting")) return t("connecting");
   return value ?? "-";
+}
+function openExternalUrl(url) {
+  try {
+    if (window.ksu_download && typeof window.ksu_download.openExternal === "function") {
+      window.ksu_download.openExternal(url);
+      return true;
+    }
+  } catch {}
+  try {
+    if (window.ksu && typeof window.ksu.openExternal === "function") {
+      window.ksu.openExternal(url);
+      return true;
+    }
+  } catch {}
+  try {
+    if (window.open(url, "_blank", "noopener,noreferrer")) return true;
+  } catch {}
+  return false;
+}
+async function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    area.remove();
+    return copied;
+  } catch {
+    return false;
+  }
+}
+async function openManagementUrl() {
+  const url = managementUrlTarget.value;
+  if (!url) return;
+  if (openExternalUrl(url)) return;
+  if (await copyTextToClipboard(url)) {
+    tell(t("managementUrlCopied"));
+  } else {
+    tell(t("managementUrlCopyFailed"), "fail");
+  }
 }
 function parseJson(result) { try { return JSON.parse(result.stdout); } catch { return null; } }
 function tell(message, type = "success") {
@@ -906,6 +962,14 @@ onUnmounted(() => {
           <section class="section-card">
             <div class="section-heading"><div><h2>{{ t('connection') }}</h2></div><span class="updated-time">{{ refreshedAt ? `${t('updated')} ${refreshedAt}` : t('checking') }}</span></div>
             <div class="details-list">
+              <div class="detail-row detail-row-url" data-testid="management-url-row">
+                <span>{{ t('managementUrl') }}</span>
+                <div class="management-url-control">
+                  <button v-if="managementUrlTarget" type="button" class="management-url-link" :class="{ 'is-hidden': !managementUrlVisible }" :aria-label="t('openManagementUrl')" :title="t('openManagementUrl')" data-testid="management-url-link" @click="openManagementUrl">{{ managementUrlVisible ? managementUrlTarget : '***' }}</button>
+                  <strong v-else>-</strong>
+                  <button v-if="managementUrlTarget" type="button" class="management-url-toggle" :aria-label="managementUrlVisible ? t('hideManagementUrl') : t('showManagementUrl')" :title="managementUrlVisible ? t('hideManagementUrl') : t('showManagementUrl')" :aria-pressed="managementUrlVisible" data-testid="management-url-toggle" @click="managementUrlVisible = !managementUrlVisible"><EyeOff v-if="managementUrlVisible" :size="13" /><Eye v-else :size="13" /></button>
+                </div>
+              </div>
               <div class="detail-row"><span>{{ t('fqdn') }}</span><strong>{{ model.fqdn }}</strong></div>
               <div class="detail-row"><span>{{ t('ipv6') }}</span><strong>{{ model.ipv6 }}</strong></div>
               <div class="detail-row"><span>{{ t('interface') }}</span><strong>{{ model.interfaceType }}</strong></div>

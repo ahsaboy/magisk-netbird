@@ -24,12 +24,20 @@ test("status model reads summary and peer connection details", () => {
   const model = statusModel({
     daemonStatus: "running",
     netbirdIp: "100.64.0.2",
+    management: { url: "https://api.netbird.io:443", connected: true },
     peers: [{ fqdn: "phone.example", netbirdIp: "100.64.0.3", status: "Connected" }]
   });
   assert.equal(model.daemon, "running");
   assert.equal(model.ip, "100.64.0.2");
   assert.equal(model.peers.length, 1);
   assert.equal(model.connected, 1);
+  assert.equal(model.management, "Connected");
+  assert.equal(model.managementUrl, "https://api.netbird.io:443");
+});
+
+test("status model falls back to a top-level management url", () => {
+  assert.equal(statusModel({ managementUrl: "https://mgmt.example" }).managementUrl, "https://mgmt.example");
+  assert.equal(statusModel({ management: { connected: true } }).managementUrl, "-");
 });
 
 test("peer model retains connection type and handshake metadata", () => {

@@ -73,6 +73,8 @@ export function statusModel(data) {
   const total = firstValue(peerSummary, ["total", "count"]);
   const connected = firstValue(peerSummary, ["connected", "connectedCount"]);
   const fallbackConnected = peers.filter((peer) => String(firstValue(peer, ["status", "state"])).toLowerCase().includes("connected")).length;
+  const managementSection = data?.management && typeof data.management === "object" ? data.management : {};
+  const managementUrl = firstValue(managementSection, ["url", "URL"]);
   return {
     daemon: daemonValue(data),
     connection: connectionState(data),
@@ -80,6 +82,7 @@ export function statusModel(data) {
     ip: firstValue(data, ["netbirdIp", "netbirdIPv4", "netbirdIpv4"]),
     ipv6: firstValue(data, ["netbirdIpV6", "netbirdIPv6", "netbirdIpv6"]),
     management: connectionValue(firstValue(data, ["management", "managementState"])),
+    managementUrl: managementUrl !== "-" ? managementUrl : firstValue(data, ["managementUrl", "managementURL", "management_url"]),
     signal: connectionValue(firstValue(data, ["signal", "signalState"])),
     interfaceType: firstValue(data, ["interfaceType", "interface"]),
     port: firstValue(data, ["wireguardPort", "wireguard_port"]),
