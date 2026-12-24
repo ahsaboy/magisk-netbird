@@ -159,7 +159,7 @@ const automationRuleStats = computed(() => {
 const automationRuleMeta = computed(() => {
   const meta = new Map();
   for (const rule of automationRules.value) {
-    const eventDriven = (rule.conditions || []).some(isPeerCondition);
+    const eventDriven = (rule.conditions || []).some(isEventCondition);
     const next = nextAutomationLabel(rule);
     meta.set(rule.id, {
       summary: automationRuleSummary(rule),
@@ -398,9 +398,19 @@ function parseLines(value, emptyLabel) {
   return lines.map((line) => line.replace(/^[-*]\s*/, ""));
 }
 const PEER_CONDITION_TYPES = ["peer-online", "peer-offline", "peer-type"];
+const SCREEN_CONDITION_TYPES = ["screen-on", "screen-off"];
 function isPeerCondition(condition) { return PEER_CONDITION_TYPES.includes(condition?.type); }
+function isScreenCondition(condition) { return SCREEN_CONDITION_TYPES.includes(condition?.type); }
+function isRangeCondition(condition) { return condition?.type === "range"; }
+function isEventCondition(condition) { return isPeerCondition(condition) || isScreenCondition(condition) || isRangeCondition(condition); }
 function parseScheduleCondition(schedule) {
+  if (SCREEN_CONDITION_TYPES.includes(schedule)) return { type: schedule, weekday: 1, value: "", rangeEnd: "07:00", peerType: "P2P" };
   const [type, value] = schedule.includes(":") ? [schedule.slice(0, schedule.indexOf(":")), schedule.slice(schedule.indexOf(":") + 1)] : ["daily", "22:00"];
+  if (isScreenCondition({ type })) return { type, weekday: 1, value, rangeEnd: "07:00", peerType: "P2P" };
+  if (type === "range") {
+    const cut = value.indexOf("-");
+    return { type, weekday: 1, value: cut >= 0 ? value.slice(0, cut) : "22:00", rangeEnd: cut >= 0 ? value.slice(cut + 1) : "07:00", peerType: "P2P" };
+  }
   if (type === "peer-type") {
     const cut = value.lastIndexOf(":");
     return { type, weekday: 1, value: cut >= 0 ? value.slice(0, cut) : value, peerType: cut >= 0 ? value.slice(cut + 1) : "P2P" };
@@ -425,6 +435,8 @@ function parseAutomationLog(output) {
   return String(output || "").split(/\r?\n/).filter(Boolean).map((line) => Object.fromEntries(line.split(/\s+/).map((field) => { const i = field.indexOf("="); return [field.slice(0, i), field.slice(i + 1)]; })));
 }
 function automationSchedule(condition) {
+  if (isRangeCondition(condition)) return `range:${condition.value}-${condition.rangeEnd || "07:00"}`;
+  if (isScreenCondition(condition)) return condition.value ? `${condition.type}:${condition.value}` : condition.type;
   if (condition.type === "once") return `once:${condition.value}`;
   if (condition.type === "weekly") return `weekly:${condition.weekday || 1}@${condition.value}`;
   if (condition.type === "peer-type") return `peer-type:${condition.value}:${condition.peerType || "P2P"}`;
@@ -434,7 +446,7 @@ function localDateTimeValue() {
   const local = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString();
   return `${local.slice(0, 10)}T22:00`;
 }
-function newAutomationCondition() { return { type: "daily", value: "22:00", weekday: 1, peerType: "P2P" }; }
+function newAutomationCondition() { return { type: "daily", value: "22:00", rangeEnd: "07:00", weekday: 1, peerType: "P2P" }; }
 function defaultAutomationForm() {
   return { id: "", name: "", action: "disconnect", conditions: [newAutomationCondition()], mode: "all", enabled: true, notify: false };
 }
@@ -449,6 +461,17 @@ function removeAutomationCondition(index) {
   if (automationForm.value.conditions.length > 1) automationForm.value.conditions.splice(index, 1);
 }
 function scheduleChanged(condition) {
+  if (isRangeCondition(condition)) {
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(condition.value || ""))) condition.value = "22:00";
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(condition.rangeEnd || ""))) condition.rangeEnd = "07:00";
+    if (condition.value === condition.rangeEnd) condition.rangeEnd = condition.value === "07:00" ? "22:00" : "07:00";
+    return;
+  }
+  if (isScreenCondition(condition)) {
+    const duration = String(condition.value || "");
+    if (duration && (!/^(0|[1-9][0-9]{0,4})$/.test(duration) || Number(duration) > 86400)) condition.value = "";
+    return;
+  }
   if (isPeerCondition(condition)) {
     if (!/^[A-Za-z0-9._-]*$/.test(String(condition.value || ""))) condition.value = "";
     if (!condition.peerType) condition.peerType = "P2P";
@@ -458,6 +481,11 @@ function scheduleChanged(condition) {
   else if (condition.type !== "once" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(condition.value)) condition.value = "22:00";
 }
 function conditionLabel(condition) {
+  if (isRangeCondition(condition)) return `${t("range")} ${condition.value}–${condition.rangeEnd || "07:00"}`;
+  if (isScreenCondition(condition)) {
+    const base = t(condition.type === "screen-on" ? "screenOn" : "screenOff");
+    return condition.value === "" || condition.value === undefined ? base : `${base} ${condition.value}${t("seconds")}`;
+  }
   if (condition.type === "once") return `${t("once")} ${String(condition.value || "").replace("T", " ")}`;
   if (condition.type === "weekly") return `${t("weekly")} ${t(`weekday${condition.weekday || 1}`)} ${condition.value}`;
   if (condition.type === "peer-online" || condition.type === "peer-offline") return `${t(condition.type === "peer-online" ? "peerOnline" : "peerOffline")} ${condition.value}`;
@@ -481,7 +509,7 @@ function formatAutomationDate(value) {
   return automationDateFormatter.value.format(date);
 }
 function nextConditionDate(condition, now = new Date()) {
-  if (isPeerCondition(condition)) return null;
+  if (isEventCondition(condition)) return null;
   const value = String(condition.value || "");
   const time = condition.type === "once" ? value.slice(11) : value;
   const [hour, minute] = time.split(":").map(Number);
@@ -518,12 +546,12 @@ function nextConditionDate(condition, now = new Date()) {
 function nextAutomationExecution(rule) {
   if (!rule.enabled) return null;
   const conditions = rule.conditions || [];
-  if (conditions.length !== 1 || isPeerCondition(conditions[0])) return null;
+  if (conditions.length !== 1 || isEventCondition(conditions[0])) return null;
   return nextConditionDate(conditions[0]);
 }
 function nextAutomationLabel(rule) {
   if (!rule.enabled) return t("disabled");
-  if ((rule.conditions || []).some(isPeerCondition)) return t("eventTriggered");
+  if ((rule.conditions || []).some(isEventCondition)) return t("eventTriggered");
   const next = nextAutomationExecution(rule);
   return next ? formatAutomationDate(next.toISOString()) : t("multipleSchedules");
 }
@@ -552,6 +580,14 @@ function automationFormArgs(form) {
 }
 function validAutomationForm(form) {
   const validConditions = form.conditions.length > 0 && form.conditions.length <= 8 && form.conditions.every((condition) => {
+    if (isRangeCondition(condition)) {
+      const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+      return timePattern.test(String(condition.value || "")) && timePattern.test(String(condition.rangeEnd || "")) && condition.value !== condition.rangeEnd;
+    }
+    if (isScreenCondition(condition)) {
+      const duration = String(condition.value ?? "");
+      return duration === "" || (/^(0|[1-9][0-9]{0,4})$/.test(duration) && Number(duration) <= 86400);
+    }
     if (condition.type === "peer-online" || condition.type === "peer-offline") return /^[A-Za-z0-9._-]{1,192}$/.test(String(condition.value || ""));
     if (condition.type === "peer-type") return /^[A-Za-z0-9._-]{1,192}$/.test(String(condition.value || "")) && ["P2P", "Relayed"].includes(condition.peerType);
     const validValue = condition.type === "once"
@@ -1187,14 +1223,29 @@ onUnmounted(() => {
               <div v-for="(condition, index) in automationForm.conditions" :key="index" class="automation-condition-item">
                 <div class="automation-condition-label"><span>{{ t('condition') }} {{ index + 1 }}</span><Button v-if="automationForm.conditions.length > 1" type="button" variant="ghost" size="icon" :aria-label="t('removeCondition')" :title="t('removeCondition')" @click="removeAutomationCondition(index)"><X :size="14" /></Button></div>
                 <div class="automation-condition-row">
-                  <select v-model="condition.type" :aria-label="`${t('condition')} ${index + 1}`" @change="scheduleChanged(condition)"><option value="once">{{ t('once') }}</option><option value="daily">{{ t('daily') }}</option><option value="weekdays">{{ t('weekdays') }}</option><option value="weekly">{{ t('weekly') }}</option><option value="peer-online">{{ t('peerOnline') }}</option><option value="peer-offline">{{ t('peerOffline') }}</option><option value="peer-type">{{ t('peerType') }}</option></select>
+                  <select v-model="condition.type" :aria-label="`${t('condition')} ${index + 1}`" @change="scheduleChanged(condition)"><option value="once">{{ t('once') }}</option><option value="daily">{{ t('daily') }}</option><option value="weekdays">{{ t('weekdays') }}</option><option value="weekly">{{ t('weekly') }}</option><option value="range">{{ t('range') }}</option><option value="screen-off">{{ t('screenOff') }}</option><option value="screen-on">{{ t('screenOn') }}</option><option value="peer-online">{{ t('peerOnline') }}</option><option value="peer-offline">{{ t('peerOffline') }}</option><option value="peer-type">{{ t('peerType') }}</option></select>
                   <select v-if="condition.type === 'weekly'" v-model.number="condition.weekday" class="automation-weekday-select" :aria-label="t('weekday')"><option v-for="day in 7" :key="day" :value="day">{{ t(`weekday${day}`) }}</option></select>
                   <template v-if="isPeerCondition(condition)">
                     <input v-model.trim="condition.value" type="text" maxlength="192" class="automation-peer-input" :placeholder="t('peerFqdnPlaceholder')" :aria-label="t('peerFqdn')" required>
                     <select v-if="condition.type === 'peer-type'" v-model="condition.peerType" class="automation-peer-type-select" :aria-label="t('connectionType')"><option value="P2P">P2P</option><option value="Relayed">Relayed</option></select>
                   </template>
+                  <template v-else-if="isRangeCondition(condition)">
+                    <div class="automation-range-fields">
+                      <input v-model="condition.value" type="time" required :aria-label="t('rangeStart')">
+                      <span aria-hidden="true">→</span>
+                      <input v-model="condition.rangeEnd" type="time" required :aria-label="t('rangeEnd')">
+                    </div>
+                  </template>
+                  <template v-else-if="isScreenCondition(condition)">
+                    <div class="automation-duration-field">
+                      <input v-model.trim="condition.value" type="text" inputmode="numeric" maxlength="5" class="automation-screen-input" :placeholder="t('screenDurationPlaceholder')" :aria-label="t('screenDuration')">
+                      <span aria-hidden="true">{{ t('seconds') }}</span>
+                    </div>
+                  </template>
                   <input v-else v-model="condition.value" :type="condition.type === 'once' ? 'datetime-local' : 'time'" required :aria-label="t('scheduledTime')">
                 </div>
+                <p v-if="isRangeCondition(condition)" class="automation-condition-hint">{{ t('rangeHint') }}</p>
+                <p v-else-if="isScreenCondition(condition)" class="automation-condition-hint">{{ t('screenDurationHint') }}</p>
               </div>
             </div>
             <Button type="button" variant="outline" size="sm" class="automation-add-condition" :disabled="automationForm.conditions.length >= 8" @click="addAutomationCondition"><Plus :size="14" />{{ t('addCondition') }}</Button>

@@ -494,6 +494,13 @@ button { touch-action: manipulation; }
 .automation-condition-row:has(.automation-weekday-select) { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1.15fr); }
 .automation-condition-row:has(.automation-peer-type-select) { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, .72fr); }
 .automation-condition-row select, .automation-condition-row input { min-height: 38px; padding: 7px 8px; background: var(--card); font-size: 11px; }
+.automation-condition-row:has(.automation-range-fields) { grid-template-columns: minmax(0, .9fr) minmax(0, 1.35fr); }
+.automation-range-fields { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 4px; }
+.automation-range-fields > span { color: var(--muted-foreground); font-size: 11px; }
+.automation-duration-field { position: relative; display: flex; align-items: center; }
+.automation-duration-field input { padding-right: 28px; }
+.automation-duration-field > span { position: absolute; right: 9px; color: var(--muted-foreground); font-size: 10px; pointer-events: none; }
+.automation-condition-hint { margin: 0; color: var(--muted-foreground); font-size: 10px; line-height: 1.45; }
 .automation-add-condition { justify-self: start; }
 .automation-preview { display: grid; gap: 3px; padding: 9px 10px; border-left: 3px solid var(--primary); background: color-mix(in oklab, var(--secondary) 55%, var(--card)); }
 .automation-preview span { color: var(--muted-foreground); font-size: 9px; }

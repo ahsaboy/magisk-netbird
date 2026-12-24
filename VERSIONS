@@ -1,4 +1,4 @@
 # Single source of truth for release versions.
 # Edit this file, then run: sh tools/version.sh sync
-MODULE=1.5.8
+MODULE=1.5.9
 NETBIRD=0.85.2

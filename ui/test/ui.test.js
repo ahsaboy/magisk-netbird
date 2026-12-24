@@ -454,6 +454,85 @@ describe("mobile WebUI", () => {
     expect(commands.some((command) => command.endsWith("webui automation-save '' 'Peer relay alert' 'notify' '1' 'all' 'peer-type:peer-a.example:Relayed' '0'"))).toBe(true);
   });
 
+
+  it("renders screen state conditions from automation rules", async () => {
+    window.ksu.exec = (command, _options, callbackName) => {
+      commands.push(command);
+      const stdout = command.endsWith("automation-list")
+        ? "auto-ab12cd34\tScreen guard\tnotify\t1\tall\tscreen-off,screen-on:30,range:22:00-07:00\t0"
+        : command.endsWith("automation-log") ? "" : JSON.stringify({ daemonStatus: "Connected", peers: [] });
+      window[callbackName](0, stdout, "");
+    };
+    await mountApp();
+    await openTab("automation");
+    expect(wrapper.text()).toContain("Screen guard");
+    expect(wrapper.text()).toContain("熄屏 · 亮屏 30秒 · 时间范围 22:00–07:00");
+    expect(wrapper.text()).toContain("事件触发");
+  });
+
+  it("saves a time range condition that can cross midnight", async () => {
+    await mountApp();
+    await openTab("automation");
+    await findButton("新建规则").trigger("click");
+    const dialog = document.body.querySelector(".automation-sheet");
+    const form = dialog.querySelector(".automation-form");
+    const nameInput = dialog.querySelector('.automation-form input[aria-label="规则名称"]');
+    nameInput.value = "Late night range";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await nextTick();
+    const typeSelect = dialog.querySelector(".automation-condition-row select");
+    typeSelect.value = "range";
+    typeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await nextTick();
+    expect(dialog.querySelector(".automation-condition-hint").textContent).toContain("跨午夜");
+    const startInput = dialog.querySelector('.automation-form input[aria-label="开始时间"]');
+    const endInput = dialog.querySelector('.automation-form input[aria-label="结束时间"]');
+    expect(endInput.value).toBe("07:00");
+    startInput.value = "23:00";
+    startInput.dispatchEvent(new Event("input", { bubbles: true }));
+    endInput.value = "06:30";
+    endInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await nextTick();
+    expect(dialog.querySelector(".automation-preview").textContent).toContain("时间范围 23:00–06:30");
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(commands.some((command) => command.endsWith("webui automation-save '' 'Late night range' 'disconnect' '1' 'all' 'range:23:00-06:30' '0'"))).toBe(true);
+  });
+
+  it("saves pure screen state and screen duration conditions", async () => {
+    await mountApp();
+    await openTab("automation");
+    await findButton("新建规则").trigger("click");
+    const dialog = document.body.querySelector(".automation-sheet");
+    const form = dialog.querySelector(".automation-form");
+    const nameInput = dialog.querySelector('.automation-form input[aria-label="规则名称"]');
+    nameInput.value = "Screen rule";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await nextTick();
+    [...dialog.querySelectorAll(".automation-action-segmented button")].find((button) => button.textContent.includes("通知")).click();
+    await nextTick();
+    const firstSelect = dialog.querySelector(".automation-condition-row select");
+    firstSelect.value = "screen-off";
+    firstSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await nextTick();
+    expect(dialog.querySelector(".automation-screen-input")).toBeTruthy();
+    await dialog.querySelector(".automation-add-condition").click();
+    await nextTick();
+    const rows = dialog.querySelectorAll(".automation-condition-row");
+    const secondSelect = rows[1].querySelector("select");
+    secondSelect.value = "screen-on";
+    secondSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await nextTick();
+    const duration = rows[1].querySelector('.automation-form input[aria-label="持续秒数"]');
+    duration.value = "30";
+    duration.dispatchEvent(new Event("input", { bubbles: true }));
+    await nextTick();
+    expect(dialog.querySelector(".automation-preview").textContent).toContain("熄屏 · 亮屏 30秒");
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(commands.some((command) => command.endsWith("webui automation-save '' 'Screen rule' 'notify' '1' 'all' 'screen-off' 'screen-on:30' '0'"))).toBe(true);
+  });
+
   it("shows a persistent progress toast while a confirmed action is pending", async () => {
     let completeRefresh;
     window.ksu.exec = (command, _options, callbackName) => {

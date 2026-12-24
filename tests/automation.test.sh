@@ -16,6 +16,7 @@ SERVICE
 chmod +x "$tmp_dir/scripts/netbird.service" "$tmp_dir/scripts/automation.sh"
 cat > "$tmp_dir/bin/netbird" <<'NETBIRD'
 #!/bin/sh
+printf '%s\n' "$*" >> "$NB_DIR/netbird.log"
 if [ -f "$NB_DIR/status.json" ]; then
   cat "$NB_DIR/status.json"
 else
@@ -28,6 +29,43 @@ cat > "$tmp_dir/bin/cmd" <<'CMD'
 printf '%s\n' "$*" >> "$NB_DIR/notifications.log"
 CMD
 chmod +x "$tmp_dir/bin/cmd"
+cat > "$tmp_dir/bin/dumpsys" <<'DUMPSYS'
+#!/bin/sh
+mode="$(cat "$NB_DIR/dumpsys_mode" 2>/dev/null || echo power)"
+[ "$mode" = fail ] && exit 1
+printf '%s\n' "${1:-}" >> "$NB_DIR/dumpsys.log"
+state="$(cat "$NB_DIR/screen" 2>/dev/null || echo on)"
+case "${1:-}" in
+  power)
+    if [ "$mode" = power ]; then
+      if [ "$state" = off ]; then
+        printf 'Power Manager State:\n  mWakefulness=Dozing\n  mLastSleepTime=100 (200 ms ago)\nmWakefulness=1\n'
+      else
+        printf 'Power Manager State:\n  mWakefulness=Awake\nmWakefulness=1\n'
+      fi
+    else
+      printf 'Power Manager State:\n  mWakefulness=1\nDisplay Power: com.android.server.power.PowerManagerService$3@1234\n'
+    fi
+    ;;
+  window)
+    if [ "$mode" = window ]; then
+      if [ "$state" = off ]; then
+        printf '  screenState=SCREEN_STATE_OFF\n  interactiveState=INTERACTIVE_STATE_SLEEP\n'
+      else
+        printf '  screenState=SCREEN_STATE_ON\n  interactiveState=INTERACTIVE_STATE_AWAKE\n'
+      fi
+    else
+      printf 'Window Manager Policy State\n'
+    fi
+    ;;
+  deviceidle)
+    if [ "$mode" = idle ]; then
+      [ "$state" = off ] && printf '  mScreenOn=false\n' || printf '  mScreenOn=true\n'
+    fi
+    ;;
+esac
+DUMPSYS
+chmod +x "$tmp_dir/bin/dumpsys"
 
 export NB_DIR="$tmp_dir"
 export NB_WATCHDOG=off
@@ -144,6 +182,202 @@ grep -F "rule=$offline_id action=notify event=success key=$offline_id:" "$journa
 grep -F "rule=$type_id action=notify event=success key=$type_id:" "$journal" >/dev/null
 rm -f "$tmp_dir/status.json"
 
+
+# --- screen state conditions (pure state + duration) ---
+count_notice() {
+  grep -F "NetBird 自动化：$1" "$tmp_dir/notifications.log" 2>/dev/null | wc -l | tr -d ' ' || true
+}
+read_screen_state_cli() {
+  NB_AUTOMATION_LIBRARY_ONLY=1 sh -c '. "$0"; read_screen_state' "$automation"
+}
+set_screen_mode() {
+  printf '%s\n' "$1" > "$tmp_dir/dumpsys_mode"
+}
+set_screen_value() {
+  printf '%s\n' "$1" > "$tmp_dir/screen"
+}
+
+set_screen_value on
+set_screen_mode power
+[ "$(read_screen_state_cli)" = on ]
+set_screen_value off
+[ "$(read_screen_state_cli)" = off ]
+set_screen_mode window
+[ "$(read_screen_state_cli)" = off ]
+set_screen_value on
+[ "$(read_screen_state_cli)" = on ]
+set_screen_mode idle
+set_screen_value off
+[ "$(read_screen_state_cli)" = off ]
+set_screen_mode fail
+[ "$(read_screen_state_cli)" = unknown ]
+set_screen_mode power
+set_screen_value on
+
+for bad_screen_cond in 'screen-off:' 'screen-off:-1' 'screen-off:abc' 'screen-off:01' 'screen-off:86401' 'screen-on:1:2'; do
+  if sh "$automation" save '' 'Bad screen cond' notify 1 all "$bad_screen_cond" >/dev/null 2>&1; then
+    echo "invalid screen condition accepted: $bad_screen_cond" >&2
+    exit 1
+  fi
+done
+
+screen_dur_id="$(sh "$automation" save '' 'Screen dur sixty' notify 1 all 'screen-off:60')"
+screen_zero_id="$(sh "$automation" save '' 'Screen zero off' notify 1 any 'screen-off:0')"
+screen_pure_any_id="$(sh "$automation" save '' 'Screen pure any' notify 1 any 'screen-off')"
+screen_pure_all_id="$(sh "$automation" save '' 'Screen pure all alone' notify 1 all 'screen-off')"
+screen_on_dur_id="$(sh "$automation" save '' 'Screen on ten' notify 1 any 'screen-on:10')"
+screen_guard_id="$(sh "$automation" save '' 'Screen guard peer' notify 1 all 'peer-online:screen-peer.example' 'screen-off')"
+
+rm -f "$tmp_dir/run/automation.screen"
+sh "$automation" evaluate
+sh "$automation" evaluate
+[ "$(count_notice 'Screen zero off')" = 0 ]
+[ "$(count_notice 'Screen pure any')" = 0 ]
+
+# Screen turns off: :0 fires once, pure any fires on edge, duration 60 waits.
+set_screen_value off
+sh "$automation" evaluate
+sh "$automation" evaluate
+[ "$(count_notice 'Screen zero off')" = 1 ]
+[ "$(count_notice 'Screen pure any')" = 1 ]
+[ "$(count_notice 'Screen dur sixty')" = 0 ]
+[ "$(count_notice 'Screen pure all alone')" = 1 ]
+
+# Unknown read must not reset the continuous timer or fire anything.
+screen_before_since="$(sed -n 's/^since=//p' "$tmp_dir/run/automation.screen")"
+set_screen_mode fail
+sh "$automation" evaluate
+[ "$(sed -n 's/^state=//p' "$tmp_dir/run/automation.screen")" = off ]
+[ "$(sed -n 's/^since=//p' "$tmp_dir/run/automation.screen")" = "$screen_before_since" ]
+set_screen_mode power
+
+# Cross the 60s threshold once; repeated evaluations must not re-fire.
+screen_sixty_ago="$(( $(date '+%s') - 65 ))"
+dur_timer="$tmp_dir/run/automation.screen.$screen_dur_id"
+sed "s/^since=.*/since=$screen_sixty_ago/" "$dur_timer" > "$dur_timer.tmp"
+mv -f "$dur_timer.tmp" "$dur_timer"
+sh "$automation" evaluate
+sh "$automation" evaluate
+[ "$(count_notice 'Screen dur sixty')" = 1 ]
+
+# Pure state in all is a guard for peer events, not a standalone trigger.
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"screen-peer.example","status":"Disconnected","connectionType":""}]}}' > "$tmp_dir/status.json"
+sh "$automation" evaluate
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"screen-peer.example","status":"Connected","connectionType":"P2P"}]}}' > "$tmp_dir/status.json"
+sh "$automation" evaluate
+[ "$(count_notice 'Screen guard peer')" = 1 ]
+[ "$(count_notice 'Screen pure all alone')" = 1 ]
+
+# With screen back on, the same peer-online transition must not satisfy guard.
+set_screen_value on
+sh "$automation" evaluate
+[ "$(count_notice 'Screen on ten')" = 0 ]
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"screen-peer.example","status":"Disconnected","connectionType":""}]}}' > "$tmp_dir/status.json"
+sh "$automation" evaluate
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"screen-peer.example","status":"Connected","connectionType":"P2P"}]}}' > "$tmp_dir/status.json"
+sh "$automation" evaluate
+[ "$(count_notice 'Screen guard peer')" = 1 ]
+[ "$(count_notice 'Screen pure any')" = 1 ]
+
+# screen-on:10 fires once after crossing 10s, and does not fire across reboot.
+screen_twelve_ago="$(( $(date '+%s') - 12 ))"
+on_timer="$tmp_dir/run/automation.screen.$screen_on_dur_id"
+sed "s/^since=.*/since=$screen_twelve_ago/" "$on_timer" > "$on_timer.tmp"
+mv -f "$on_timer.tmp" "$on_timer"
+sh "$automation" evaluate
+sh "$automation" evaluate
+[ "$(count_notice 'Screen on ten')" = 1 ]
+sed "s/^boot_id=.*/boot_id=other-boot/" "$on_timer" > "$on_timer.tmp"
+mv -f "$on_timer.tmp" "$on_timer"
+sh "$automation" evaluate
+[ "$(count_notice 'Screen on ten')" = 1 ]
+
+for screen_rule_id in "$screen_dur_id" "$screen_zero_id" "$screen_pure_any_id" "$screen_pure_all_id" "$screen_on_dur_id" "$screen_guard_id"; do
+  sh "$automation" delete "$screen_rule_id"
+done
+rm -f "$tmp_dir/status.json" "$tmp_dir/run/automation.screen"
+
+# --- time range gating and priority short-circuit ---
+for bad_range in 'range:22:00-22:00' 'range:25:00-01:00' 'range:22:00' 'range:22:00-' 'range:aa:00-01:00'; do
+  if sh "$automation" save '' 'Bad range' notify 1 all "$bad_range" >/dev/null 2>&1; then
+    echo "invalid range condition accepted: $bad_range" >&2
+    exit 1
+  fi
+done
+
+outside_range="range:$(date -d '2 hours ago' '+%H:%M')-$(date -d '1 hour ago' '+%H:%M')"
+inside_range="range:$(date -d '1 hour ago' '+%H:%M')-$(date -d '1 hour' '+%H:%M')"
+if NB_AUTOMATION_LIBRARY_ONLY=1 sh -c '. "$0"; range_matches_now "$1" "$2"' "$automation" "$outside_range" "$(date '+%H:%M')"; then
+  echo "outside range matched current time" >&2
+  exit 1
+fi
+NB_AUTOMATION_LIBRARY_ONLY=1 sh -c '. "$0"; range_matches_now "$1" "$2"' "$automation" "$inside_range" "$(date '+%H:%M')"
+
+# No screen rules: evaluate must not query dumpsys.
+rm -f "$tmp_dir/dumpsys.log" "$tmp_dir/status.json"
+sh "$automation" evaluate
+[ ! -s "$tmp_dir/dumpsys.log" ]
+
+# Time gate blocks screen queries and window timer outside the range.
+set_screen_value off
+set_screen_mode power
+rm -f "$tmp_dir/run/automation.ranges" "$tmp_dir/dumpsys.log"
+gated_id="$(sh "$automation" save '' 'Gated screen' notify 1 all "$outside_range" 'screen-off:60')"
+rm -f "$tmp_dir/dumpsys.log"
+sh "$automation" evaluate
+[ ! -s "$tmp_dir/dumpsys.log" ]
+[ ! -f "$tmp_dir/run/automation.screen.$gated_id" ]
+[ "$(count_notice 'Gated screen')" = 0 ]
+
+sh "$automation" save "$gated_id" 'Gated screen' notify 1 all "$inside_range" 'screen-off:60' >/dev/null
+sh "$automation" evaluate
+[ -s "$tmp_dir/dumpsys.log" ]
+[ -f "$tmp_dir/run/automation.screen.$gated_id" ]
+[ "$(count_notice 'Gated screen')" = 0 ]
+
+# Outside the window the per-rule timer file is left untouched.
+sh "$automation" save "$gated_id" 'Gated screen' notify 1 all "$outside_range" 'screen-off:60' >/dev/null
+gated_timer="$tmp_dir/run/automation.screen.$gated_id"
+old_epoch="$(( $(date '+%s') - 120 ))"
+sed -e "s/^since=.*/since=$old_epoch/" -e "s/^checked=.*/checked=$old_epoch/" "$gated_timer" > "$gated_timer.tmp"
+mv -f "$gated_timer.tmp" "$gated_timer"
+cp "$gated_timer" "$tmp_dir/gated_timer.before"
+sh "$automation" evaluate
+cmp -s "$gated_timer" "$tmp_dir/gated_timer.before"
+[ "$(count_notice 'Gated screen')" = 0 ]
+
+# Re-entering the window after a poll gap resets the timer (no immediate fire).
+sh "$automation" save "$gated_id" 'Gated screen' notify 1 all "$inside_range" 'screen-off:60' >/dev/null
+sh "$automation" evaluate
+[ "$(count_notice 'Gated screen')" = 0 ]
+
+# Continuous polling inside the window accumulates and fires once.
+recent_epoch="$(date '+%s')"
+sed -e "s/^since=.*/since=$((recent_epoch - 65))/" -e "s/^checked=.*/checked=$recent_epoch/" "$gated_timer" > "$gated_timer.tmp"
+mv -f "$gated_timer.tmp" "$gated_timer"
+sh "$automation" evaluate
+sh "$automation" evaluate
+[ "$(count_notice 'Gated screen')" = 1 ]
+sh "$automation" delete "$gated_id"
+
+# 'any' with a matching time condition fires without querying screen state.
+time_any_id="$(sh "$automation" save '' 'Time short circuit' notify 1 any "daily:$(date -d '1 minute ago' '+%H:%M')" 'screen-off:60')"
+rm -f "$tmp_dir/dumpsys.log"
+sh "$automation" evaluate
+[ "$(count_notice 'Time short circuit')" = 1 ]
+[ ! -s "$tmp_dir/dumpsys.log" ]
+sh "$automation" delete "$time_any_id"
+
+# Range entry is a one-shot event for a range-only rule.
+rm -f "$tmp_dir/run/automation.ranges"
+range_only_id="$(sh "$automation" save '' 'Range entry' notify 1 all "$inside_range")"
+sh "$automation" evaluate
+sh "$automation" evaluate
+[ "$(count_notice 'Range entry')" = 1 ]
+sh "$automation" delete "$range_only_id"
+
+rm -f "$tmp_dir/run/automation.ranges" "$tmp_dir/run/automation.screen.$gated_id" "$tmp_dir/run/automation.screen.$screen_dur_id" "$tmp_dir/run/automation.screen.$screen_on_dur_id"
+
 if sh "$automation" delete auto-deadbeef >/dev/null 2>&1; then
   echo "unknown rule deletion succeeded" >&2
   exit 1
@@ -161,4 +395,17 @@ sh "$automation" delete "$online_id"
 sh "$automation" delete "$offline_id"
 sh "$automation" delete "$type_id"
 [ -z "$(sh "$automation" list)" ]
+# Peer status is not queried when the time gate fails.
+peer_gated_id="$(sh "$automation" save '' 'Gated peer' notify 1 all "$outside_range" 'peer-online:screen-peer.example')"
+rm -f "$tmp_dir/netbird.log" "$tmp_dir/dumpsys.log"
+sh "$automation" evaluate
+[ ! -s "$tmp_dir/netbird.log" ]
+[ ! -s "$tmp_dir/dumpsys.log" ]
+sh "$automation" delete "$peer_gated_id"
+rm -f "$tmp_dir/run/automation.ranges"
+# With no enabled rules at all, evaluate must not query dumpsys or netbird.
+rm -f "$tmp_dir/dumpsys.log" "$tmp_dir/netbird.log" "$tmp_dir/status.json"
+sh "$automation" evaluate
+[ ! -s "$tmp_dir/dumpsys.log" ]
+[ ! -s "$tmp_dir/netbird.log" ]
 printf 'automation protocol tests: ok\n'
