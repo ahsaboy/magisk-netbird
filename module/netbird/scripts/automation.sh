@@ -233,6 +233,9 @@ write_rule() {
     valid_id "$write_id" || return 2
     [ -f "$(rule_file "$write_id")" ] || return 1
     parse_rule "$(rule_file "$write_id")" || return 1
+    # Any edit (including toggling enabled) resets per-rule runtime timers so
+    # stale elapsed time or thresholds cannot leak across rule changes.
+    rm -f "$NB_RUN_DIR/automation.screen.$write_id" "$NB_RUN_DIR/automation.range.$write_id"
     write_order="$parsed_order"
     [ "$write_notify_seen" = 1 ] || write_notify="$parsed_notify"
   fi
@@ -266,7 +269,7 @@ list_rules() {
 delete_rule() {
   delete_file="$(rule_file "$1")" || return 2
   [ -f "$delete_file" ] || return 1
-  rm -f "$delete_file" "$NB_RUN_DIR/automation.screen.$1"
+  rm -f "$delete_file" "$NB_RUN_DIR/automation.screen.$1" "$NB_RUN_DIR/automation.range.$1"
 }
 
 valid_journal_key() {
@@ -392,6 +395,7 @@ journal_list() {
 
 schedule_occurrence() {
   occurrence_schedule="$1"
+  occurrence_tolerance="${2:-300}"
   now_epoch="$(date '+%s')"
   now_date="$(date '+%Y-%m-%d')"
   now_day="$(date '+%u')"
@@ -419,7 +423,7 @@ schedule_occurrence() {
   occurrence_epoch="$(date -d "$occurrence_date $occurrence_time" '+%s' 2>/dev/null || true)"
   case "$occurrence_epoch" in ''|*[!0-9]*) return 1 ;; esac
   delta=$((now_epoch - occurrence_epoch))
-  [ "$delta" -ge 0 ] && [ "$delta" -le 300 ] || return 1
+  [ "$delta" -ge 0 ] && [ "$delta" -le "$occurrence_tolerance" ] || return 1
   printf '%sT%s\n' "$occurrence_date" "$occurrence_time"
 }
 
@@ -595,12 +599,12 @@ screen_state_from_power() {
 screen_state_from_window() {
   awk '
     {
-      line = $0
+      line = tolower($0)
       gsub(/\r/, "", line)
-      if (line ~ /screenState=SCREEN_STATE_ON/) { print "on"; found = 1; exit }
-      if (line ~ /screenState=SCREEN_STATE_OFF/) { print "off"; found = 1; exit }
-      if (line ~ /interactiveState=INTERACTIVE_STATE_AWAKE/) { if (win_int == "") win_int = "on" }
-      if (line ~ /interactiveState=INTERACTIVE_STATE_SLEEP/) { if (win_int == "") win_int = "off" }
+      if (line ~ /screenstate[[:space:]]*=[[:space:]]*screen_state_on/) { print "on"; found = 1; exit }
+      if (line ~ /screenstate[[:space:]]*=[[:space:]]*screen_state_off/) { print "off"; found = 1; exit }
+      if (line ~ /interactivestate[[:space:]]*=[[:space:]]*interactive_state_awake/) { if (win_int == "") win_int = "on" }
+      if (line ~ /interactivestate[[:space:]]*=[[:space:]]*interactive_state_sleep/) { if (win_int == "") win_int = "off" }
     }
     END { if (!found && win_int != "") { print win_int; found = 1 } if (!found) exit 1 }
   '
@@ -618,20 +622,28 @@ screen_state_from_idle() {
   '
 }
 
+dumpsys_read() {
+  if command -v busybox >/dev/null 2>&1; then
+    busybox timeout 10 dumpsys "$@" 2>/dev/null || true
+  else
+    dumpsys "$@" 2>/dev/null || true
+  fi
+}
+
 read_screen_state() {
   if ! command -v dumpsys >/dev/null 2>&1; then
     printf 'unknown\n'
     return 0
   fi
-  ss_dump_out="$(dumpsys power 2>/dev/null || true)"
+  ss_dump_out="$(dumpsys_read power)"
   ss_dump_state="$(printf '%s\n' "$ss_dump_out" | screen_state_from_power || true)"
   case "$ss_dump_state" in on|off) printf '%s\n' "$ss_dump_state"; return 0 ;; esac
 
-  ss_dump_out="$(dumpsys window policy 2>/dev/null || true)"
+  ss_dump_out="$(dumpsys_read window policy)"
   ss_dump_state="$(printf '%s\n' "$ss_dump_out" | screen_state_from_window || true)"
   case "$ss_dump_state" in on|off) printf '%s\n' "$ss_dump_state"; return 0 ;; esac
 
-  ss_dump_out="$(dumpsys deviceidle 2>/dev/null || true)"
+  ss_dump_out="$(dumpsys_read deviceidle)"
   ss_dump_state="$(printf '%s\n' "$ss_dump_out" | screen_state_from_idle || true)"
   case "$ss_dump_state" in on|off) ;; *) ss_dump_state="unknown" ;; esac
   printf '%s\n' "$ss_dump_state"
@@ -646,6 +658,16 @@ screen_boot_id() {
 # Poll gap beyond this resets screen timers: screen time only accumulates while
 # a rule that needs it is actively being evaluated (e.g. inside its time window).
 SCREEN_POLL_MAX_GAP=90
+PEER_POLL_MAX_GAP=90
+
+next_eval_cycle() {
+  cycle_file="$NB_RUN_DIR/automation.cycle"
+  cycle_value="$(cat "$cycle_file" 2>/dev/null || true)"
+  case "$cycle_value" in ''|*[!0-9]*) cycle_value=0 ;; esac
+  cycle_value=$((cycle_value + 1))
+  printf '%s\n' "$cycle_value" > "$cycle_file"
+  eval_cycle="$cycle_value"
+}
 
 # Maintain global screen state across polls and emit state-entry edge tokens
 # (screen-on / screen-off). Duration thresholds are tracked per rule so time
@@ -662,6 +684,7 @@ update_screen_snapshot() {
   ss_saved_since=""
   ss_saved_elapsed=""
   ss_saved_checked=""
+  ss_saved_cycle=""
   if [ -f "$ss_file" ]; then
     while IFS='=' read -r ss_key ss_val; do
       case "$ss_key" in
@@ -670,6 +693,7 @@ update_screen_snapshot() {
         since) ss_saved_since="$ss_val" ;;
         elapsed) ss_saved_elapsed="$ss_val" ;;
         checked) ss_saved_checked="$ss_val" ;;
+        cycle) ss_saved_cycle="$ss_val" ;;
       esac
     done < "$ss_file"
   fi
@@ -680,8 +704,10 @@ update_screen_snapshot() {
   case "$ss_saved_since" in ''|*[!0-9]*) ss_saved_ok=0 ;; esac
   case "$ss_saved_elapsed" in ''|*[!0-9]*) ss_saved_ok=0 ;; esac
   case "$ss_saved_checked" in ''|*[!0-9]*) ss_saved_ok=0 ;; esac
+  case "$ss_saved_cycle" in ''|*[!0-9]*) ss_saved_ok=0 ;; esac
   ss_gap=0
   if [ "$ss_saved_ok" = 1 ]; then
+    [ "$ss_saved_cycle" = "$((eval_cycle - 1))" ] || ss_gap=1
     ss_since_check=$((ss_now_epoch - ss_saved_checked))
     if [ "$ss_since_check" -lt 0 ] || [ "$ss_since_check" -gt "$SCREEN_POLL_MAX_GAP" ]; then
       ss_gap=1
@@ -726,8 +752,8 @@ update_screen_snapshot() {
   if [ -n "$ss_write_state" ]; then
     ss_state_tmp="$NB_RUN_DIR/automation.screen.$$"
     {
-      printf 'boot_id=%s\nstate=%s\nsince=%s\nelapsed=%s\nchecked=%s\n' \
-        "$ss_boot_id" "$ss_write_state" "$ss_write_since" "$ss_write_elapsed" "$ss_now_epoch"
+      printf 'boot_id=%s\nstate=%s\nsince=%s\nelapsed=%s\nchecked=%s\ncycle=%s\n' \
+        "$ss_boot_id" "$ss_write_state" "$ss_write_since" "$ss_write_elapsed" "$ss_now_epoch" "$eval_cycle"
     } > "$ss_state_tmp" && {
       chmod 0600 "$ss_state_tmp" 2>/dev/null || true
       mv -f "$ss_state_tmp" "$ss_file" 2>/dev/null || true
@@ -737,12 +763,12 @@ update_screen_snapshot() {
 
 # Per-rule duration timer: only called for rules whose time gate passed and
 # that still need screen evaluation, so time outside the window never counts.
+# Emits rule-scoped level/duration tokens to avoid cross-rule leakage.
 update_rule_screen_timer() {
   urs_id="$1"
   urs_conditions="$2"
   urs_now_state="$3"
   urs_now_epoch="$4"
-  case "$urs_now_state" in on|off) ;; *) return 0 ;; esac
   urs_file="$NB_RUN_DIR/automation.screen.$urs_id"
   urs_boot_id="$(screen_boot_id)"
   urs_saved_boot=""
@@ -750,6 +776,7 @@ update_rule_screen_timer() {
   urs_saved_since=""
   urs_saved_elapsed=""
   urs_saved_checked=""
+  urs_saved_cycle=""
   if [ -f "$urs_file" ]; then
     while IFS='=' read -r urs_key urs_val; do
       case "$urs_key" in
@@ -758,6 +785,7 @@ update_rule_screen_timer() {
         since) urs_saved_since="$urs_val" ;;
         elapsed) urs_saved_elapsed="$urs_val" ;;
         checked) urs_saved_checked="$urs_val" ;;
+        cycle) urs_saved_cycle="$urs_val" ;;
       esac
     done < "$urs_file"
   fi
@@ -768,8 +796,27 @@ update_rule_screen_timer() {
   case "$urs_saved_since" in ''|*[!0-9]*) urs_saved_ok=0 ;; esac
   case "$urs_saved_elapsed" in ''|*[!0-9]*) urs_saved_ok=0 ;; esac
   case "$urs_saved_checked" in ''|*[!0-9]*) urs_saved_ok=0 ;; esac
+  case "$urs_saved_cycle" in ''|*[!0-9]*) urs_saved_ok=0 ;; esac
+
+  if [ "$urs_now_state" != on ] && [ "$urs_now_state" != off ]; then
+    # Unknown reads preserve accumulated time and refresh liveness as long as
+    # this rule was evaluated on the immediately previous cycle.
+    if [ "$urs_saved_ok" = 1 ] && [ "$urs_saved_cycle" = "$((eval_cycle - 1))" ]; then
+      urs_tmp="$urs_file.$$"
+      {
+        printf 'boot_id=%s\nstate=%s\nsince=%s\nelapsed=%s\nchecked=%s\ncycle=%s\n' \
+          "$urs_boot_id" "$urs_saved_state" "$urs_saved_since" "$urs_saved_elapsed" "$urs_now_epoch" "$eval_cycle"
+      } > "$urs_tmp" && {
+        chmod 0600 "$urs_tmp" 2>/dev/null || true
+        mv -f "$urs_tmp" "$urs_file" 2>/dev/null || true
+      }
+    fi
+    return 0
+  fi
+
   urs_gap=0
   if [ "$urs_saved_ok" = 1 ]; then
+    [ "$urs_saved_cycle" = "$((eval_cycle - 1))" ] || urs_gap=1
     urs_since_check=$((urs_now_epoch - urs_saved_checked))
     if [ "$urs_since_check" -lt 0 ] || [ "$urs_since_check" -gt "$SCREEN_POLL_MAX_GAP" ]; then
       urs_gap=1
@@ -802,10 +849,13 @@ update_rule_screen_timer() {
         urs_want="${urs_cond#screen-}"
         urs_want="${urs_want%%:*}"
         urs_threshold="${urs_cond#*:}"
-        if [ "$urs_want" = "$urs_now_state" ] &&
-          [ "$urs_prev" -lt "$urs_threshold" ] && [ "$urs_threshold" -le "$urs_elapsed" ] &&
-          ! grep -Fxq -- "$urs_cond" "$transition_file"; then
-          printf '%s\n' "$urs_cond" >> "$transition_file"
+        if [ "$urs_want" = "$urs_now_state" ] && [ "$urs_elapsed" -ge "$urs_threshold" ]; then
+          urs_level_token="screen-level:$urs_id:$urs_cond"
+          grep -Fxq -- "$urs_level_token" "$transition_file" || printf '%s\n' "$urs_level_token" >> "$transition_file"
+          if [ "$urs_prev" -lt "$urs_threshold" ] && [ "$urs_threshold" -le "$urs_elapsed" ]; then
+            urs_event_token="screen-duration:$urs_id:$urs_cond"
+            grep -Fxq -- "$urs_event_token" "$transition_file" || printf '%s\n' "$urs_event_token" >> "$transition_file"
+          fi
         fi
         ;;
     esac
@@ -813,8 +863,8 @@ update_rule_screen_timer() {
 
   urs_tmp="$urs_file.$$"
   {
-    printf 'boot_id=%s\nstate=%s\nsince=%s\nelapsed=%s\nchecked=%s\n' \
-      "$urs_boot_id" "$urs_now_state" "$urs_since" "$urs_elapsed" "$urs_now_epoch"
+    printf 'boot_id=%s\nstate=%s\nsince=%s\nelapsed=%s\nchecked=%s\ncycle=%s\n' \
+      "$urs_boot_id" "$urs_now_state" "$urs_since" "$urs_elapsed" "$urs_now_epoch" "$eval_cycle"
   } > "$urs_tmp" && {
     chmod 0600 "$urs_tmp" 2>/dev/null || true
     mv -f "$urs_tmp" "$urs_file" 2>/dev/null || true
@@ -837,34 +887,51 @@ range_matches_now() {
   }'
 }
 
-# Emit range:<start>-<end> tokens only when a range becomes active.
-update_range_snapshot() {
-  ur_rules="$1"
-  ur_now="$2"
-  ur_file="$NB_RUN_DIR/automation.ranges"
-  ur_all="$NB_RUN_DIR/automation.ranges.all.$$"
-  ur_cur="$NB_RUN_DIR/automation.ranges.$$"
-  awk -F '\t' '$4 == 1 {
-    n = split($6, c, ",")
-    for (i = 1; i <= n; i++) if (c[i] ~ /^range:/) print c[i]
-  }' "$ur_rules" | sort -u > "$ur_all"
-  if [ ! -s "$ur_all" ]; then
-    rm -f "$ur_all" "$ur_cur" "$ur_file"
-    return 0
+# Per-rule range state: emit a one-shot entry token when a range becomes active
+# for that rule (including newly enabled/created rules and after reboot/gaps).
+update_rule_range_state() {
+  urr_id="$1"
+  urr_conditions="$2"
+  urr_now="$3"
+  urr_file="$NB_RUN_DIR/automation.range.$urr_id"
+  urr_boot_id="$(screen_boot_id)"
+  urr_saved_boot=""
+  urr_saved_cycle=""
+  urr_saved_active=""
+  if [ -f "$urr_file" ]; then
+    while IFS='=' read -r urr_key urr_val; do
+      case "$urr_key" in
+        boot_id) urr_saved_boot="$urr_val" ;;
+        cycle) urr_saved_cycle="$urr_val" ;;
+        active) urr_saved_active="$urr_val" ;;
+      esac
+    done < "$urr_file"
   fi
-  : > "$ur_cur"
-  while IFS= read -r ur_range; do
-    [ -n "$ur_range" ] || continue
-    if range_matches_now "$ur_range" "$ur_now"; then
-      printf '%s\n' "$ur_range" >> "$ur_cur"
-      if [ ! -f "$ur_file" ] || ! grep -Fxq -- "$ur_range" "$ur_file"; then
-        printf '%s\n' "$ur_range" >> "$transition_file"
-      fi
-    fi
-  done < "$ur_all"
-  chmod 0600 "$ur_cur" 2>/dev/null || true
-  mv -f "$ur_cur" "$ur_file" 2>/dev/null || true
-  rm -f "$ur_all"
+  urr_prev_active=""
+  if [ -f "$urr_file" ] && [ "$urr_saved_boot" = "$urr_boot_id" ] && [ "$urr_saved_cycle" = "$((eval_cycle - 1))" ]; then
+    urr_prev_active="$urr_saved_active"
+  fi
+  urr_cur_active=""
+  for urr_cond in $(printf '%s' "$urr_conditions" | tr ',' ' '); do
+    case "$urr_cond" in
+      range:*)
+        if range_matches_now "$urr_cond" "$urr_now"; then
+          urr_cur_active="${urr_cur_active}${urr_cur_active:+,}$urr_cond"
+          case ",$urr_prev_active," in
+            *",$urr_cond,"*) ;;
+            *) printf 'range-entry:%s:%s\n' "$urr_id" "$urr_cond" >> "$transition_file" ;;
+          esac
+        fi
+        ;;
+    esac
+  done
+  urr_tmp="$urr_file.$$"
+  {
+    printf 'boot_id=%s\ncycle=%s\nactive=%s\n' "$urr_boot_id" "$eval_cycle" "$urr_cur_active"
+  } > "$urr_tmp" && {
+    chmod 0600 "$urr_tmp" 2>/dev/null || true
+    mv -f "$urr_tmp" "$urr_file" 2>/dev/null || true
+  }
 }
 
 
@@ -913,11 +980,50 @@ ensure_peer_queried() {
   evaluate_status="$(automation_status_json || true)"
   case "$evaluate_status" in
     *'"daemonStatus"'*)
-      [ -f "$peers_snapshot" ] || { : > "$peers_snapshot"; chmod 0600 "$peers_snapshot" 2>/dev/null || true; }
+      peer_state_file="$NB_RUN_DIR/automation.peers.state"
+      peer_baseline=1
+      if [ -f "$peers_snapshot" ] && [ -f "$peer_state_file" ]; then
+        peer_saved_boot=""
+        peer_saved_checked=""
+        peer_saved_cycle=""
+        while IFS='=' read -r peer_key peer_val; do
+          case "$peer_key" in
+            boot_id) peer_saved_boot="$peer_val" ;;
+            checked) peer_saved_checked="$peer_val" ;;
+            cycle) peer_saved_cycle="$peer_val" ;;
+          esac
+        done < "$peer_state_file"
+        if [ "$peer_saved_boot" = "$(screen_boot_id)" ]; then
+          case "$peer_saved_checked" in
+            ''|*[!0-9]*) ;;
+            *)
+              case "$peer_saved_cycle" in
+                ''|*[!0-9]*) ;;
+                *)
+                  if [ "$peer_saved_cycle" = "$((eval_cycle - 1))" ]; then
+                    peer_now_epoch="$(date '+%s')"
+                    peer_since_check=$((peer_now_epoch - peer_saved_checked))
+                    if [ "$peer_since_check" -ge 0 ] && [ "$peer_since_check" -le "$PEER_POLL_MAX_GAP" ]; then
+                      peer_baseline=0
+                    fi
+                  fi
+                  ;;
+              esac
+              ;;
+          esac
+        fi
+      fi
       peer_status_rows "$evaluate_status" > "$peers_snapshot_new" || true
-      peer_transitions "$peers_snapshot" "$peers_snapshot_new" >> "$transition_file" || true
+      if [ "$peer_baseline" = 0 ]; then
+        peer_transitions "$peers_snapshot" "$peers_snapshot_new" >> "$transition_file" || true
+      fi
       chmod 0600 "$peers_snapshot_new" 2>/dev/null || true
       mv -f "$peers_snapshot_new" "$peers_snapshot" 2>/dev/null || true
+      peer_state_tmp="$peer_state_file.$$"
+      printf 'boot_id=%s\nchecked=%s\ncycle=%s\n' "$(screen_boot_id)" "$(date '+%s')" "$eval_cycle" > "$peer_state_tmp" && {
+        chmod 0600 "$peer_state_tmp" 2>/dev/null || true
+        mv -f "$peer_state_tmp" "$peer_state_file" 2>/dev/null || true
+      }
       ;;
   esac
 }
@@ -932,6 +1038,7 @@ evaluate_rules() {
   : > "$occurrence_actions" || { release_lock; return 1; }
   : > "$transition_file" || { rm -f "$transition_file"; release_lock; return 1; }
   list_rules > "$rules_tmp" || { rm -f "$rules_tmp" "$occurrence_actions" "$transition_file"; release_lock; return 1; }
+  next_eval_cycle
   # No enabled automation rules: do not query screen, peers or status at all.
   if ! awk -F '\t' '$4 == 1 { found = 1 } END { exit !found }' "$rules_tmp"; then
     rm -f "$rules_tmp" "$occurrence_actions" "$transition_file"
@@ -944,9 +1051,26 @@ evaluate_rules() {
   peer_query_done=0
   screen_now_state=""
   screen_now_epoch=0
-  update_range_snapshot "$rules_tmp" "$now_hhmm"
   while IFS="$(printf '\t')" read -r parsed_id parsed_name parsed_action parsed_enabled parsed_mode parsed_conditions parsed_notify; do
     [ "$parsed_enabled" = 1 ] || continue
+    max_screen_duration=0
+    has_range=0
+    for parsed_condition in $(printf '%s' "$parsed_conditions" | tr ',' ' '); do
+      case "$parsed_condition" in
+        screen-on:*|screen-off:*)
+          parsed_duration="${parsed_condition#*:}"
+          [ "$parsed_duration" -gt "$max_screen_duration" ] && max_screen_duration="$parsed_duration"
+          ;;
+        range:*) has_range=1 ;;
+      esac
+    done
+    if [ "$has_range" = 1 ]; then
+      update_rule_range_state "$parsed_id" "$parsed_conditions" "$now_hhmm"
+    fi
+    schedule_tolerance=300
+    if [ "$parsed_mode" = all ] && [ "$max_screen_duration" -gt 0 ]; then
+      schedule_tolerance=$((300 + max_screen_duration))
+    fi
     condition_count=0
     time_total=0
     time_matched=0
@@ -969,7 +1093,7 @@ evaluate_rules() {
           range_level=0
           range_matches_now "$parsed_condition" "$now_hhmm" && range_level=1
           range_entry=0
-          grep -Fxq -- "$parsed_condition" "$transition_file" && range_entry=1
+          grep -Fxq -- "range-entry:$parsed_id:$parsed_condition" "$transition_file" && range_entry=1
           if [ "$parsed_mode" = all ]; then
             [ "$range_level" = 1 ] && time_matched=$((time_matched + 1))
             [ "$range_entry" = 1 ] && matched_event=1
@@ -981,7 +1105,7 @@ evaluate_rules() {
           ;;
         *)
           time_total=$((time_total + 1))
-          occurrence="$(schedule_occurrence "$parsed_condition" 2>/dev/null || true)"
+          occurrence="$(schedule_occurrence "$parsed_condition" "$schedule_tolerance" 2>/dev/null || true)"
           if [ -n "$occurrence" ]; then
             time_matched=$((time_matched + 1))
             case " $due_occurrences " in *" $occurrence "*) ;; *) due_occurrences="${due_occurrences}${due_occurrences:+ }$occurrence" ;; esac
@@ -1018,9 +1142,13 @@ evaluate_rules() {
             *) evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$event_occurrence" ;;
           esac
         fi
-        continue
-      fi
-      if [ "$has_screen" = 0 ] && [ "$has_peer" = 0 ]; then
+        time_fired_now=0
+        case " $due_occurrences " in *" $event_occurrence "*) time_fired_now=1 ;; esac
+        [ "$range_any_entry" = 1 ] && time_fired_now=1
+        if [ "$time_fired_now" = 1 ] || { [ "$has_screen" = 0 ] && [ "$has_peer" = 0 ]; }; then
+          continue
+        fi
+      elif [ "$has_screen" = 0 ] && [ "$has_peer" = 0 ]; then
         continue
       fi
     fi
@@ -1030,7 +1158,7 @@ evaluate_rules() {
     lower_matched=0
     if [ "$has_screen" = 1 ]; then
       ensure_screen_queried
-      if [ "$has_duration_screen" = 1 ] && { [ "$screen_now_state" = on ] || [ "$screen_now_state" = off ]; }; then
+      if [ "$has_duration_screen" = 1 ]; then
         update_rule_screen_timer "$parsed_id" "$parsed_conditions" "$screen_now_state" "$screen_now_epoch"
       fi
       for parsed_condition in $(printf '%s' "$parsed_conditions" | tr ',' ' '); do
@@ -1039,6 +1167,9 @@ evaluate_rules() {
             if [ "$parsed_mode" = all ] && [ "$condition_count" -gt 1 ]; then
               if [ "$screen_now_state" = "${parsed_condition#screen-}" ]; then
                 lower_matched=$((lower_matched + 1))
+                if grep -Fxq -- "$parsed_condition" "$transition_file"; then
+                  matched_event=1
+                fi
               fi
             elif grep -Fxq -- "$parsed_condition" "$transition_file"; then
               lower_matched=$((lower_matched + 1))
@@ -1046,7 +1177,14 @@ evaluate_rules() {
             fi
             ;;
           screen-on:*|screen-off:*)
-            if grep -Fxq -- "$parsed_condition" "$transition_file"; then
+            if [ "$parsed_mode" = all ]; then
+              if grep -Fxq -- "screen-level:$parsed_id:$parsed_condition" "$transition_file"; then
+                lower_matched=$((lower_matched + 1))
+              fi
+              if grep -Fxq -- "screen-duration:$parsed_id:$parsed_condition" "$transition_file"; then
+                matched_event=1
+              fi
+            elif grep -Fxq -- "screen-duration:$parsed_id:$parsed_condition" "$transition_file"; then
               lower_matched=$((lower_matched + 1))
               matched_event=1
             fi

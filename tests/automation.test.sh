@@ -312,6 +312,16 @@ if NB_AUTOMATION_LIBRARY_ONLY=1 sh -c '. "$0"; range_matches_now "$1" "$2"' "$au
   exit 1
 fi
 NB_AUTOMATION_LIBRARY_ONLY=1 sh -c '. "$0"; range_matches_now "$1" "$2"' "$automation" "$inside_range" "$(date '+%H:%M')"
+for range_case in '21:59:1' '22:00:0' '23:59:0' '00:00:0' '06:59:0' '07:00:1'; do
+  range_time="${range_case%:*}"
+  range_want="${range_case##*:}"
+  if NB_AUTOMATION_LIBRARY_ONLY=1 sh -c '. "$0"; range_matches_now "$1" "$2"' "$automation" 'range:22:00-07:00' "$range_time"; then
+    range_rc=0
+  else
+    range_rc=1
+  fi
+  [ "$range_rc" = "$range_want" ] || { echo "range match mismatch at $range_time" >&2; exit 1; }
+done
 
 # No screen rules: evaluate must not query dumpsys.
 rm -f "$tmp_dir/dumpsys.log" "$tmp_dir/status.json"
@@ -336,7 +346,9 @@ sh "$automation" evaluate
 [ "$(count_notice 'Gated screen')" = 0 ]
 
 # Outside the window the per-rule timer file is left untouched.
-sh "$automation" save "$gated_id" 'Gated screen' notify 1 all "$outside_range" 'screen-off:60' >/dev/null
+gated_rule_file="$tmp_dir/automation/rules/$gated_id.conf"
+sed "s|^condition=$inside_range$|condition=$outside_range|" "$gated_rule_file" > "$gated_rule_file.tmp"
+mv -f "$gated_rule_file.tmp" "$gated_rule_file"
 gated_timer="$tmp_dir/run/automation.screen.$gated_id"
 old_epoch="$(( $(date '+%s') - 120 ))"
 sed -e "s/^since=.*/since=$old_epoch/" -e "s/^checked=.*/checked=$old_epoch/" "$gated_timer" > "$gated_timer.tmp"
@@ -346,8 +358,9 @@ sh "$automation" evaluate
 cmp -s "$gated_timer" "$tmp_dir/gated_timer.before"
 [ "$(count_notice 'Gated screen')" = 0 ]
 
-# Re-entering the window after a poll gap resets the timer (no immediate fire).
-sh "$automation" save "$gated_id" 'Gated screen' notify 1 all "$inside_range" 'screen-off:60' >/dev/null
+# Re-entering the window after a skipped cycle resets the timer (no immediate fire).
+sed "s|^condition=$outside_range$|condition=$inside_range|" "$gated_rule_file" > "$gated_rule_file.tmp"
+mv -f "$gated_rule_file.tmp" "$gated_rule_file"
 sh "$automation" evaluate
 [ "$(count_notice 'Gated screen')" = 0 ]
 
@@ -360,8 +373,8 @@ sh "$automation" evaluate
 [ "$(count_notice 'Gated screen')" = 1 ]
 sh "$automation" delete "$gated_id"
 
-# 'any' with a matching time condition fires without querying screen state.
-time_any_id="$(sh "$automation" save '' 'Time short circuit' notify 1 any "daily:$(date -d '1 minute ago' '+%H:%M')" 'screen-off:60')"
+# 'any' with a fresh matching time condition fires without querying screen state.
+time_any_id="$(sh "$automation" save '' 'Time short circuit' notify 1 any "$inside_range" 'screen-off:60')"
 rm -f "$tmp_dir/dumpsys.log"
 sh "$automation" evaluate
 [ "$(count_notice 'Time short circuit')" = 1 ]
@@ -408,4 +421,114 @@ rm -f "$tmp_dir/dumpsys.log" "$tmp_dir/netbird.log" "$tmp_dir/status.json"
 sh "$automation" evaluate
 [ ! -s "$tmp_dir/dumpsys.log" ]
 [ ! -s "$tmp_dir/netbird.log" ]
+
+# --- review regression coverage ---
+set_screen_mode power
+set_screen_value off
+
+# Per-rule duration tokens must not leak to another rule with the same condition.
+dur_a="$(sh "$automation" save '' 'Dur A' notify 1 any 'screen-off:60')"
+dur_b="$(sh "$automation" save '' 'Dur B' notify 1 any 'screen-off:60')"
+sh "$automation" evaluate
+[ "$(count_notice 'Dur A')" = 0 ]
+[ "$(count_notice 'Dur B')" = 0 ]
+timer_a="$tmp_dir/run/automation.screen.$dur_a"
+sed "s/^since=.*/since=$(( $(date '+%s') - 65 ))/" "$timer_a" > "$timer_a.tmp"
+mv -f "$timer_a.tmp" "$timer_a"
+sh "$automation" evaluate
+[ "$(count_notice 'Dur A')" = 1 ]
+[ "$(count_notice 'Dur B')" = 0 ]
+sh "$automation" delete "$dur_a"
+sh "$automation" delete "$dur_b"
+
+# Editing/toggling a rule resets its per-rule timer.
+edit_id="$(sh "$automation" save '' 'Edit reset' notify 1 any 'screen-off:60')"
+sh "$automation" evaluate
+[ -f "$tmp_dir/run/automation.screen.$edit_id" ]
+sh "$automation" save "$edit_id" 'Edit reset' notify 0 any 'screen-off:60' >/dev/null
+[ ! -f "$tmp_dir/run/automation.screen.$edit_id" ]
+sh "$automation" delete "$edit_id"
+
+# 'all' duration is a level: a later peer event still matches after threshold.
+rm -f "$tmp_dir/run/automation.peers" "$tmp_dir/run/automation.peers.state"
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"late.example","status":"Disconnected","connectionType":""}]}}' > "$tmp_dir/status.json"
+peer_dur_id="$(sh "$automation" save '' 'Peer after dur' notify 1 all 'peer-online:late.example' 'screen-off:60')"
+sh "$automation" evaluate
+timer_pd="$tmp_dir/run/automation.screen.$peer_dur_id"
+sed "s/^since=.*/since=$(( $(date '+%s') - 120 ))/" "$timer_pd" > "$timer_pd.tmp"
+mv -f "$timer_pd.tmp" "$timer_pd"
+sh "$automation" evaluate
+[ "$(count_notice 'Peer after dur')" = 0 ]
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"late.example","status":"Connected","connectionType":"P2P"}]}}' > "$tmp_dir/status.json"
+sh "$automation" evaluate
+[ "$(count_notice 'Peer after dur')" = 1 ]
+sh "$automation" delete "$peer_dur_id"
+
+# 'all' range + pure screen state fires on the screen edge inside the window.
+set_screen_value on
+range_screen_id="$(sh "$automation" save '' 'Range screen edge' notify 1 all "$inside_range" 'screen-off')"
+sh "$automation" evaluate
+[ "$(count_notice 'Range screen edge')" = 0 ]
+set_screen_value off
+sh "$automation" evaluate
+sh "$automation" evaluate
+[ "$(count_notice 'Range screen edge')" = 1 ]
+sh "$automation" delete "$range_screen_id"
+
+# A stale peer snapshot after skipped cycles must be treated as a new baseline.
+rm -f "$tmp_dir/run/automation.peers" "$tmp_dir/run/automation.peers.state"
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"stale.example","status":"Disconnected","connectionType":""}]}}' > "$tmp_dir/status.json"
+stale_peer_id="$(sh "$automation" save '' 'Stale peer' notify 1 all "$inside_range" 'peer-online:stale.example')"
+sh "$automation" evaluate
+stale_conf="$tmp_dir/automation/rules/$stale_peer_id.conf"
+sed "s|^condition=$inside_range\$|condition=$outside_range|" "$stale_conf" > "$stale_conf.tmp"
+mv -f "$stale_conf.tmp" "$stale_conf"
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"stale.example","status":"Connected","connectionType":"P2P"}]}}' > "$tmp_dir/status.json"
+sh "$automation" evaluate
+sed "s|^condition=$outside_range\$|condition=$inside_range|" "$stale_conf" > "$stale_conf.tmp"
+mv -f "$stale_conf.tmp" "$stale_conf"
+sh "$automation" evaluate
+[ "$(count_notice 'Stale peer')" = 0 ]
+sh "$automation" delete "$stale_peer_id"
+
+# Unknown screen reads preserve accumulated duration across a >90s gap.
+set_screen_value off
+set_screen_mode power
+unknown_id="$(sh "$automation" save '' 'Unknown keep' notify 1 any 'screen-off:60')"
+sh "$automation" evaluate
+timer_unknown="$tmp_dir/run/automation.screen.$unknown_id"
+sed -e "s/^since=.*/since=$(( $(date '+%s') - 300 ))/" -e "s/^checked=.*/checked=$(( $(date '+%s') - 100 ))/" "$timer_unknown" > "$timer_unknown.tmp"
+mv -f "$timer_unknown.tmp" "$timer_unknown"
+set_screen_mode fail
+sh "$automation" evaluate
+set_screen_mode power
+sh "$automation" evaluate
+[ "$(count_notice 'Unknown keep')" = 1 ]
+sh "$automation" delete "$unknown_id"
+
+# all daily + long screen duration: the schedule window extends by the duration.
+long_schedule="daily:$(date -d '10 minutes ago' '+%H:%M')"
+long_id="$(sh "$automation" save '' 'Daily long' notify 1 all "$long_schedule" 'screen-off:600')"
+sh "$automation" evaluate
+[ "$(count_notice 'Daily long')" = 0 ]
+timer_long="$tmp_dir/run/automation.screen.$long_id"
+sed "s/^since=.*/since=$(( $(date '+%s') - 605 ))/" "$timer_long" > "$timer_long.tmp"
+mv -f "$timer_long.tmp" "$timer_long"
+sh "$automation" evaluate
+[ "$(count_notice 'Daily long')" = 1 ]
+sh "$automation" delete "$long_id"
+
+# 'any' schedule tolerance must still evaluate lower-priority peer events.
+rm -f "$tmp_dir/run/automation.peers" "$tmp_dir/run/automation.peers.state"
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"tol.example","status":"Disconnected","connectionType":""}]}}' > "$tmp_dir/status.json"
+tol_schedule="daily:$(date -d '1 minute ago' '+%H:%M')"
+tol_id="$(sh "$automation" save '' 'Any tolerance' notify 1 any "$tol_schedule" 'peer-online:tol.example')"
+sh "$automation" evaluate
+[ "$(count_notice 'Any tolerance')" = 1 ]
+printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"tol.example","status":"Connected","connectionType":"P2P"}]}}' > "$tmp_dir/status.json"
+sh "$automation" evaluate
+[ "$(count_notice 'Any tolerance')" = 2 ]
+sh "$automation" delete "$tol_id"
+rm -f "$tmp_dir/status.json"
+
 printf 'automation protocol tests: ok\n'
