@@ -502,19 +502,18 @@ execute_rule() {
   fi
   case "$execute_action:$execute_status" in
     connect:*'"daemonStatus":"Connected"'*)
+      # Already in the desired state: record skipped for the journal, but do
+      # not send a system notification for no-op executions.
       journal_event "$execute_id" "$execute_action" skipped "$execute_key"
-      notify_rule_result "$execute_notify" "$execute_id" "$execute_name" skipped
       return 0
       ;;
     disconnect:*'"daemonStatus":"Disconnected"'*)
       journal_event "$execute_id" "$execute_action" skipped "$execute_key"
-      notify_rule_result "$execute_notify" "$execute_id" "$execute_name" skipped
       return 0
       ;;
   esac
   if [ "$execute_action" = disconnect ] && ! automation_daemon_running; then
     journal_event "$execute_id" "$execute_action" skipped "$execute_key"
-    notify_rule_result "$execute_notify" "$execute_id" "$execute_name" skipped
     return 0
   fi
   journal_event "$execute_id" "$execute_action" started "$execute_key" || return 1

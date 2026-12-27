@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.5.11 — NetBird v0.85.2
+- Skipped automation results (already connected/disconnected, or daemon not running) are now written to the execution history without sending a system notification; the notification reminder hint reflects that skipped results stay silent.
+- 自动化“已跳过”结果（已连接/已断开/守护进程未运行）现在只写入执行记录，不再发送系统通知；同步更新通知提醒提示文案。
+
 ## v1.5.10 — NetBird v0.85.2
 - Fixed v1.5.9 automation regressions: screen duration tokens are isolated per rule, duration conditions work as levels under all-match for later peer events, range + screen state triggers on state changes inside the window, stale peer snapshots rebuild a baseline after gaps/reboots, per-rule range state handles re-enabling/new rules/restarts, unknown screen reads preserve elapsed time, and rule edits/toggles reset per-rule timers.
 - Extended schedule tolerances for long screen durations, stopped any-match schedules from hiding lower-priority peer/screen events inside their tolerance window, added a timeout to dumpsys reads, and broadened window fallback matching.

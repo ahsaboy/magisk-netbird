@@ -96,7 +96,10 @@ TZ=Etc/GMT+8 sh "$automation" evaluate
 [ "$(grep -c "key=$negative_id:" "$journal")" = 1 ]
 grep -F "rule=$rule_id action=disconnect event=skipped key=$rule_id:" "$journal" >/dev/null
 sh "$automation" log | grep -F "event=skipped" >/dev/null
-grep -F 'notification post' "$tmp_dir/notifications.log" | grep -F 'Notify disconnect' >/dev/null
+if grep -F 'Notify disconnect' "$tmp_dir/notifications.log" >/dev/null 2>&1; then
+  echo "skipped result should not send a notification" >&2
+  exit 1
+fi
 forged_ts="$(date '+%Y-%m-%dT%H:%M:%S%z' | sed 's/\([+-][0-9][0-9]\)\([0-9][0-9]\)$/\1:\2/')"
 forged_record="v=1 ts=$forged_ts rule=$localized_id action=connect event=success key=$rule_id:$(date '+%Y-%m-%dT%H:%M')"
 printf '%s\n' "$forged_record" >> "$journal"
@@ -529,6 +532,20 @@ printf '%s\n' '{"daemonStatus":"Connected","peers":{"details":[{"fqdn":"tol.exam
 sh "$automation" evaluate
 [ "$(count_notice 'Any tolerance')" = 2 ]
 sh "$automation" delete "$tol_id"
+
+# Skipped connect/disconnect results stay in the journal without notifications.
+set_screen_value off
+set_screen_mode power
+silent_id="$(sh "$automation" save '' 'Silent connect' disconnect 1 all 'screen-on' 1)"
+sh "$automation" evaluate
+set_screen_value on
+sh "$automation" evaluate
+grep -F "rule=$silent_id action=disconnect event=skipped" "$tmp_dir/run/automation.log" >/dev/null
+if grep -F 'Silent connect' "$tmp_dir/notifications.log" >/dev/null 2>&1; then
+  echo "skipped screen action sent a notification" >&2
+  exit 1
+fi
+sh "$automation" delete "$silent_id"
 rm -f "$tmp_dir/status.json"
 
 printf 'automation protocol tests: ok\n'
