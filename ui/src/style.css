@@ -497,6 +497,9 @@ button { touch-action: manipulation; }
 .automation-condition-row:has(.automation-range-fields) { grid-template-columns: minmax(0, .9fr) minmax(0, 1.35fr); }
 .automation-range-fields { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 4px; }
 .automation-range-fields > span { color: var(--muted-foreground); font-size: 11px; }
+.automation-condition-row:has(.automation-battery-fields) { grid-template-columns: minmax(0, .9fr) minmax(0, 1.35fr); }
+.automation-battery-fields { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; align-items: center; gap: 4px; }
+.automation-battery-fields > span { color: var(--muted-foreground); font-size: 11px; }
 .automation-duration-field { position: relative; display: flex; align-items: center; }
 .automation-duration-field input { padding-right: 28px; }
 .automation-duration-field > span { position: absolute; right: 9px; color: var(--muted-foreground); font-size: 10px; pointer-events: none; }

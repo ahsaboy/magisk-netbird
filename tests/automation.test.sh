@@ -63,6 +63,13 @@ case "${1:-}" in
       [ "$state" = off ] && printf '  mScreenOn=false\n' || printf '  mScreenOn=true\n'
     fi
     ;;
+  battery)
+    if [ -f "$NB_DIR/battery_dump" ]; then
+      cat "$NB_DIR/battery_dump"
+    else
+      exit 1
+    fi
+    ;;
 esac
 DUMPSYS
 chmod +x "$tmp_dir/bin/dumpsys"
@@ -547,5 +554,205 @@ if grep -F 'Silent connect' "$tmp_dir/notifications.log" >/dev/null 2>&1; then
 fi
 sh "$automation" delete "$silent_id"
 rm -f "$tmp_dir/status.json"
+
+# --- battery percentage and power-source conditions ---
+# No earlier test uses battery conditions, so dumpsys battery must never have
+# been called. Battery rules must also keep sysfs reads lazy.
+if grep -Fx 'battery' "$tmp_dir/dumpsys.log" >/dev/null 2>&1; then
+  echo "battery was polled without any battery rule" >&2
+  exit 1
+fi
+for bad_battery_cond in 'battery<=101' 'battery>=-1' 'battery<=020' 'battery<20' 'battery<=abc' 'battery>=' 'power:ac' 'power:' 'battery<=20:1'; do
+  if sh "$automation" save '' 'Bad battery cond' notify 1 all "$bad_battery_cond" >/dev/null 2>&1; then
+    echo "invalid battery condition accepted: $bad_battery_cond" >&2
+    exit 1
+  fi
+done
+
+power_root="$tmp_dir/power_supply"
+empty_power_root="$tmp_dir/power_supply_empty"
+mkdir -p "$power_root/battery" "$power_root/ac" "$power_root/usb" "$power_root/wireless" "$empty_power_root"
+set_battery_sysfs() {
+  printf '%s\n' "$1" > "$power_root/battery/capacity"
+  printf '%s\n' "$2" > "$power_root/battery/status"
+  printf '%s\n' "$3" > "$power_root/ac/online"
+  printf '%s\n' "$4" > "$power_root/usb/online"
+  printf '0\n' > "$power_root/wireless/online"
+}
+read_battery_cli() {
+  NB_POWER_SUPPLY_DIR="$1" NB_AUTOMATION_LIBRARY_ONLY=1 sh -c '. "$0"; read_battery_state_complete; printf "%s|%s\n" "$battery_level" "$battery_power"' "$automation"
+}
+
+# Status-only fallback when there are no charger online nodes.
+status_root="$tmp_dir/power_status_only"
+mkdir -p "$status_root/battery"
+printf '42\n' > "$status_root/battery/capacity"
+for status_case in 'Charging|charging' 'Full|charging' 'Not charging|charging' 'Discharging|battery' 'Unknown|' ; do
+  status_value="${status_case%%|*}"
+  status_want="${status_case#*|}"
+  printf '%s\n' "$status_value" > "$status_root/battery/status"
+  [ "$(read_battery_cli "$status_root")" = "42|$status_want" ] || {
+    echo "battery status fallback failed: $status_value" >&2
+    exit 1
+  }
+done
+
+export NB_POWER_SUPPLY_DIR="$power_root"
+rm -f "$tmp_dir/run/automation.battery"
+set_battery_sysfs 50 Discharging 0 0
+[ "$(read_battery_cli "$power_root")" = '50|battery' ]
+set_battery_sysfs 50 Discharging 1 0
+[ "$(read_battery_cli "$power_root")" = '50|charging' ]
+set_battery_sysfs 50 Discharging 0 1
+[ "$(read_battery_cli "$power_root")" = '50|charging' ]
+
+set_battery_sysfs 50 Discharging 0 0
+guard_range="range:$(date -d '1 hour ago' '+%H:%M')-$(date -d '2 hours' '+%H:%M')"
+battery_low_id="$(sh "$automation" save '' 'Battery low' notify 1 all 'battery<=20')"
+battery_high_id="$(sh "$automation" save '' 'Battery high' notify 1 any 'battery>=80')"
+power_charge_id="$(sh "$automation" save '' 'Power charging' notify 1 all 'power:charging')"
+power_battery_id="$(sh "$automation" save '' 'Power battery' notify 1 all 'power:battery')"
+battery_guard_id="$(sh "$automation" save '' 'Battery guard' notify 1 all "$guard_range" 'battery<=20')"
+
+sh "$automation" evaluate
+for battery_notice in 'Battery low' 'Battery high' 'Power charging' 'Power battery' 'Battery guard'; do
+  [ "$(count_notice "$battery_notice")" = 0 ] || {
+    echo "battery rule fired on baseline: $battery_notice" >&2
+    exit 1
+  }
+done
+
+# Cross below the threshold once; the guard rule fires when the battery enters
+# its condition inside the active time range.
+set_battery_sysfs 15 Discharging 0 0
+sh "$automation" evaluate
+[ "$(count_notice 'Battery low')" = 1 ]
+[ "$(count_notice 'Battery guard')" = 1 ]
+[ "$(count_notice 'Battery high')" = 0 ]
+[ "$(count_notice 'Power charging')" = 0 ]
+[ "$(count_notice 'Power battery')" = 0 ]
+sh "$automation" evaluate
+[ "$(count_notice 'Battery low')" = 1 ]
+[ "$(count_notice 'Battery guard')" = 1 ]
+
+# Cross above the high threshold and plug in at the same time: threshold and
+# power-source edges each fire once, and repeated evaluations stay quiet.
+set_battery_sysfs 85 Charging 1 0
+sh "$automation" evaluate
+[ "$(count_notice 'Battery high')" = 1 ]
+[ "$(count_notice 'Power charging')" = 1 ]
+[ "$(count_notice 'Power battery')" = 0 ]
+sh "$automation" evaluate
+[ "$(count_notice 'Battery high')" = 1 ]
+[ "$(count_notice 'Power charging')" = 1 ]
+
+# Unplug: the on-battery rule fires once on the transition.
+set_battery_sysfs 85 Discharging 0 0
+sh "$automation" evaluate
+[ "$(count_notice 'Power battery')" = 1 ]
+sh "$automation" evaluate
+[ "$(count_notice 'Power battery')" = 1 ]
+
+# Full/Not charging still count as external power when the charger is online.
+set_battery_sysfs 100 'Not charging' 1 0
+sh "$automation" evaluate
+[ "$(count_notice 'Power battery')" = 1 ]
+sh "$automation" delete "$battery_low_id"
+sh "$automation" delete "$battery_high_id"
+sh "$automation" delete "$power_charge_id"
+sh "$automation" delete "$power_battery_id"
+sh "$automation" delete "$battery_guard_id"
+
+# Priority: a failed time or screen gate must not query battery at all.
+# Point sysfs at an empty directory so an accidental battery query would fall
+# back to dumpsys and leave an observable log entry.
+NB_POWER_SUPPLY_DIR="$empty_power_root"
+export NB_POWER_SUPPLY_DIR
+rm -f "$tmp_dir/battery_dump"
+: > "$tmp_dir/dumpsys.log"
+priority_time_id="$(sh "$automation" save '' 'Time before battery' notify 1 all 'once:2000-01-01T00:00' 'battery<=50')"
+sh "$automation" evaluate
+if grep -Fx 'battery' "$tmp_dir/dumpsys.log" >/dev/null 2>&1; then
+  echo "battery was queried after a failed time gate" >&2
+  exit 1
+fi
+sh "$automation" delete "$priority_time_id"
+
+set_screen_mode power
+set_screen_value off
+: > "$tmp_dir/dumpsys.log"
+sh "$automation" evaluate
+priority_screen_id="$(sh "$automation" save '' 'Screen before battery' notify 1 all 'screen-on' 'battery<=50' 1)"
+sh "$automation" evaluate
+if grep -Fx 'battery' "$tmp_dir/dumpsys.log" >/dev/null 2>&1; then
+  echo "battery was queried after a failed screen gate" >&2
+  exit 1
+fi
+sh "$automation" delete "$priority_screen_id"
+
+# dumpsys battery fallback when sysfs has no usable fields.
+NB_POWER_SUPPLY_DIR="$empty_power_root"
+export NB_POWER_SUPPLY_DIR
+cat > "$tmp_dir/battery_dump" <<'BATTERY'
+Current Battery Service state:
+  AC powered: false
+  USB powered: true
+  Wireless powered: false
+  status: 2
+  level: 35
+BATTERY
+[ "$(read_battery_cli "$empty_power_root")" = '35|charging' ]
+rm -f "$tmp_dir/battery_dump"
+[ "$(read_battery_cli "$empty_power_root")" = '|' ]
+cat > "$tmp_dir/battery_dump" <<'BATTERY'
+Current Battery Service state:
+  AC powered: false
+  USB powered: false
+  Wireless powered: false
+  status: 3
+  level: 25
+BATTERY
+[ "$(read_battery_cli "$empty_power_root")" = '25|battery' ]
+
+NB_POWER_SUPPLY_DIR="$empty_power_root"
+export NB_POWER_SUPPLY_DIR
+fallback_id="$(sh "$automation" save '' 'Fallback battery' notify 1 all 'battery<=20')"
+: > "$tmp_dir/dumpsys.log"
+sh "$automation" evaluate
+[ "$(count_notice 'Fallback battery')" = 0 ]
+cat > "$tmp_dir/battery_dump" <<'BATTERY'
+Current Battery Service state:
+  AC powered: true
+  status: 2
+  level: 15
+BATTERY
+sh "$automation" evaluate
+[ "$(count_notice 'Fallback battery')" = 1 ]
+grep -Fx 'battery' "$tmp_dir/dumpsys.log" >/dev/null
+rm -f "$tmp_dir/battery_dump"
+sh "$automation" evaluate
+[ "$(count_notice 'Fallback battery')" = 1 ]
+sh "$automation" delete "$fallback_id"
+
+# Unknown reads preserve the previous baseline; the next real crossing fires.
+NB_POWER_SUPPLY_DIR="$power_root"
+export NB_POWER_SUPPLY_DIR
+set_battery_sysfs 50 Discharging 0 0
+unknown_battery_id="$(sh "$automation" save '' 'Unknown battery keep' notify 1 all 'battery<=20')"
+sh "$automation" evaluate
+[ "$(count_notice 'Unknown battery keep')" = 0 ]
+NB_POWER_SUPPLY_DIR="$empty_power_root"
+export NB_POWER_SUPPLY_DIR
+rm -f "$tmp_dir/battery_dump"
+sh "$automation" evaluate
+[ "$(count_notice 'Unknown battery keep')" = 0 ]
+NB_POWER_SUPPLY_DIR="$power_root"
+export NB_POWER_SUPPLY_DIR
+set_battery_sysfs 15 Discharging 0 0
+sh "$automation" evaluate
+[ "$(count_notice 'Unknown battery keep')" = 1 ]
+sh "$automation" evaluate
+[ "$(count_notice 'Unknown battery keep')" = 1 ]
+sh "$automation" delete "$unknown_battery_id"
 
 printf 'automation protocol tests: ok\n'

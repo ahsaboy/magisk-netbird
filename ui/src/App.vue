@@ -402,8 +402,13 @@ const SCREEN_CONDITION_TYPES = ["screen-on", "screen-off"];
 function isPeerCondition(condition) { return PEER_CONDITION_TYPES.includes(condition?.type); }
 function isScreenCondition(condition) { return SCREEN_CONDITION_TYPES.includes(condition?.type); }
 function isRangeCondition(condition) { return condition?.type === "range"; }
-function isEventCondition(condition) { return isPeerCondition(condition) || isScreenCondition(condition) || isRangeCondition(condition); }
+function isBatteryCondition(condition) { return condition?.type === "battery"; }
+function isPowerCondition(condition) { return condition?.type === "power"; }
+function isEventCondition(condition) { return isPeerCondition(condition) || isScreenCondition(condition) || isRangeCondition(condition) || isBatteryCondition(condition) || isPowerCondition(condition); }
 function parseScheduleCondition(schedule) {
+  const batteryMatch = /^battery(<=|>=)(.*)$/.exec(schedule);
+  if (batteryMatch) return { type: "battery", batteryOperator: batteryMatch[1], value: batteryMatch[2], weekday: 1, rangeEnd: "07:00", peerType: "P2P" };
+  if (schedule.startsWith("power:")) return { type: "power", value: schedule.slice(6), weekday: 1, rangeEnd: "07:00", peerType: "P2P" };
   if (SCREEN_CONDITION_TYPES.includes(schedule)) return { type: schedule, weekday: 1, value: "", rangeEnd: "07:00", peerType: "P2P" };
   const [type, value] = schedule.includes(":") ? [schedule.slice(0, schedule.indexOf(":")), schedule.slice(schedule.indexOf(":") + 1)] : ["daily", "22:00"];
   if (isScreenCondition({ type })) return { type, weekday: 1, value, rangeEnd: "07:00", peerType: "P2P" };
@@ -435,6 +440,8 @@ function parseAutomationLog(output) {
   return String(output || "").split(/\r?\n/).filter(Boolean).map((line) => Object.fromEntries(line.split(/\s+/).map((field) => { const i = field.indexOf("="); return [field.slice(0, i), field.slice(i + 1)]; })));
 }
 function automationSchedule(condition) {
+  if (isBatteryCondition(condition)) return `battery${condition.batteryOperator || "<="}${condition.value}`;
+  if (isPowerCondition(condition)) return `power:${condition.value}`;
   if (isRangeCondition(condition)) return `range:${condition.value}-${condition.rangeEnd || "07:00"}`;
   if (isScreenCondition(condition)) return condition.value ? `${condition.type}:${condition.value}` : condition.type;
   if (condition.type === "once") return `once:${condition.value}`;
@@ -446,7 +453,7 @@ function localDateTimeValue() {
   const local = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString();
   return `${local.slice(0, 10)}T22:00`;
 }
-function newAutomationCondition() { return { type: "daily", value: "22:00", rangeEnd: "07:00", weekday: 1, peerType: "P2P" }; }
+function newAutomationCondition() { return { type: "daily", value: "22:00", rangeEnd: "07:00", weekday: 1, peerType: "P2P", batteryOperator: "<=" }; }
 function defaultAutomationForm() {
   return { id: "", name: "", action: "disconnect", conditions: [newAutomationCondition()], mode: "all", enabled: true, notify: false };
 }
@@ -461,6 +468,16 @@ function removeAutomationCondition(index) {
   if (automationForm.value.conditions.length > 1) automationForm.value.conditions.splice(index, 1);
 }
 function scheduleChanged(condition) {
+  if (isBatteryCondition(condition)) {
+    if (!["<=", ">="].includes(condition.batteryOperator)) condition.batteryOperator = "<=";
+    const level = String(condition.value ?? "");
+    if (!/^(0|[1-9][0-9]{0,2})$/.test(level) || Number(level) > 100) condition.value = "20";
+    return;
+  }
+  if (isPowerCondition(condition)) {
+    if (!["charging", "battery"].includes(condition.value)) condition.value = "charging";
+    return;
+  }
   if (isRangeCondition(condition)) {
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(condition.value || ""))) condition.value = "22:00";
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(condition.rangeEnd || ""))) condition.rangeEnd = "07:00";
@@ -481,6 +498,8 @@ function scheduleChanged(condition) {
   else if (condition.type !== "once" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(condition.value)) condition.value = "22:00";
 }
 function conditionLabel(condition) {
+  if (isBatteryCondition(condition)) return `${t("batteryLevel")} ${condition.batteryOperator === ">=" ? "≥" : "≤"} ${condition.value}%`;
+  if (isPowerCondition(condition)) return `${t("powerState")} ${t(condition.value === "battery" ? "powerBattery" : "powerCharging")}`;
   if (isRangeCondition(condition)) return `${t("range")} ${condition.value}–${condition.rangeEnd || "07:00"}`;
   if (isScreenCondition(condition)) {
     const base = t(condition.type === "screen-on" ? "screenOn" : "screenOff");
@@ -580,6 +599,11 @@ function automationFormArgs(form) {
 }
 function validAutomationForm(form) {
   const validConditions = form.conditions.length > 0 && form.conditions.length <= 8 && form.conditions.every((condition) => {
+    if (isBatteryCondition(condition)) {
+      const level = String(condition.value ?? "");
+      return ["<=", ">="].includes(condition.batteryOperator) && /^(0|[1-9][0-9]{0,2})$/.test(level) && Number(level) <= 100;
+    }
+    if (isPowerCondition(condition)) return ["charging", "battery"].includes(condition.value);
     if (isRangeCondition(condition)) {
       const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
       return timePattern.test(String(condition.value || "")) && timePattern.test(String(condition.rangeEnd || "")) && condition.value !== condition.rangeEnd;
@@ -1223,7 +1247,7 @@ onUnmounted(() => {
               <div v-for="(condition, index) in automationForm.conditions" :key="index" class="automation-condition-item">
                 <div class="automation-condition-label"><span>{{ t('condition') }} {{ index + 1 }}</span><Button v-if="automationForm.conditions.length > 1" type="button" variant="ghost" size="icon" :aria-label="t('removeCondition')" :title="t('removeCondition')" @click="removeAutomationCondition(index)"><X :size="14" /></Button></div>
                 <div class="automation-condition-row">
-                  <select v-model="condition.type" :aria-label="`${t('condition')} ${index + 1}`" @change="scheduleChanged(condition)"><option value="once">{{ t('once') }}</option><option value="daily">{{ t('daily') }}</option><option value="weekdays">{{ t('weekdays') }}</option><option value="weekly">{{ t('weekly') }}</option><option value="range">{{ t('range') }}</option><option value="screen-off">{{ t('screenOff') }}</option><option value="screen-on">{{ t('screenOn') }}</option><option value="peer-online">{{ t('peerOnline') }}</option><option value="peer-offline">{{ t('peerOffline') }}</option><option value="peer-type">{{ t('peerType') }}</option></select>
+                  <select v-model="condition.type" :aria-label="`${t('condition')} ${index + 1}`" @change="scheduleChanged(condition)"><option value="once">{{ t('once') }}</option><option value="daily">{{ t('daily') }}</option><option value="weekdays">{{ t('weekdays') }}</option><option value="weekly">{{ t('weekly') }}</option><option value="range">{{ t('range') }}</option><option value="screen-off">{{ t('screenOff') }}</option><option value="screen-on">{{ t('screenOn') }}</option><option value="battery">{{ t('batteryLevel') }}</option><option value="power">{{ t('powerState') }}</option><option value="peer-online">{{ t('peerOnline') }}</option><option value="peer-offline">{{ t('peerOffline') }}</option><option value="peer-type">{{ t('peerType') }}</option></select>
                   <select v-if="condition.type === 'weekly'" v-model.number="condition.weekday" class="automation-weekday-select" :aria-label="t('weekday')"><option v-for="day in 7" :key="day" :value="day">{{ t(`weekday${day}`) }}</option></select>
                   <template v-if="isPeerCondition(condition)">
                     <input v-model.trim="condition.value" type="text" maxlength="192" class="automation-peer-input" :placeholder="t('peerFqdnPlaceholder')" :aria-label="t('peerFqdn')" required>
@@ -1242,10 +1266,28 @@ onUnmounted(() => {
                       <span aria-hidden="true">{{ t('seconds') }}</span>
                     </div>
                   </template>
+                  <template v-else-if="isBatteryCondition(condition)">
+                    <div class="automation-battery-fields">
+                      <select v-model="condition.batteryOperator" class="automation-battery-operator" :aria-label="t('batteryComparison')">
+                        <option value="<=">≤</option>
+                        <option value=">=">≥</option>
+                      </select>
+                      <input v-model.trim="condition.value" type="text" inputmode="numeric" maxlength="3" class="automation-battery-input" :placeholder="t('batteryThresholdPlaceholder')" :aria-label="t('batteryThreshold')" required>
+                      <span aria-hidden="true">%</span>
+                    </div>
+                  </template>
+                  <template v-else-if="isPowerCondition(condition)">
+                    <select v-model="condition.value" class="automation-power-select" :aria-label="t('powerState')">
+                      <option value="charging">{{ t('powerCharging') }}</option>
+                      <option value="battery">{{ t('powerBattery') }}</option>
+                    </select>
+                  </template>
                   <input v-else v-model="condition.value" :type="condition.type === 'once' ? 'datetime-local' : 'time'" required :aria-label="t('scheduledTime')">
                 </div>
                 <p v-if="isRangeCondition(condition)" class="automation-condition-hint">{{ t('rangeHint') }}</p>
                 <p v-else-if="isScreenCondition(condition)" class="automation-condition-hint">{{ t('screenDurationHint') }}</p>
+                <p v-else-if="isBatteryCondition(condition)" class="automation-condition-hint">{{ t('batteryHint') }}</p>
+                <p v-else-if="isPowerCondition(condition)" class="automation-condition-hint">{{ t('powerHint') }}</p>
               </div>
             </div>
             <Button type="button" variant="outline" size="sm" class="automation-add-condition" :disabled="automationForm.conditions.length >= 8" @click="addAutomationCondition"><Plus :size="14" />{{ t('addCondition') }}</Button>

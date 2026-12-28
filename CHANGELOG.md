@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.12 — NetBird v0.85.2
+- Added battery threshold and power-source automation conditions (`battery<=N`, `battery>=N`, `power:charging`, `power:battery`). Battery/power is queried lazily only when an enabled rule reaches it after higher-priority time/screen gates, reading Linux `power_supply` sysfs first and falling back to `dumpsys battery`; evaluation order is time → screen → battery → peer.
+- Updated the WebUI automation editor with battery/power condition controls, validation and hints.
+- 自动化新增电量阈值与供电状态条件（`battery<=N`、`battery>=N`、`power:charging`、`power:battery`）。仅在启用规则通过时间/屏幕等高优先级条件后才懒查询，优先读取 Linux `power_supply` sysfs，不可用时回退 `dumpsys battery`；按 时间 → 屏幕 → 电量 → Peer 顺序判定。
+- WebUI 自动化编辑器新增电量/供电条件控件、校验与提示。
+
 ## v1.5.11 — NetBird v0.85.2
 - Skipped automation results (already connected/disconnected, or daemon not running) are now written to the execution history without sending a system notification; the notification reminder hint reflects that skipped results stay silent.
 - 自动化“已跳过”结果（已连接/已断开/守护进程未运行）现在只写入执行记录，不再发送系统通知；同步更新通知提醒提示文案。

@@ -49,6 +49,9 @@ valid_condition() {
       ;;
     screen-on|screen-off) return 0 ;;
     screen-on:*|screen-off:*) valid_screen_duration "${1#*:}" ;;
+    battery\<=*) valid_battery_threshold "${1#battery<=}" ;;
+    battery\>=*) valid_battery_threshold "${1#battery>=}" ;;
+    power:charging|power:battery) return 0 ;;
     range:*) valid_range "$1" ;;
     *) valid_schedule "$1" ;;
   esac
@@ -92,6 +95,11 @@ valid_schedule() {
 valid_screen_duration() {
   case "${1:-}" in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
   [ "${#1}" -le 5 ] && [ "$1" -le 86400 ]
+}
+
+valid_battery_threshold() {
+  case "${1:-}" in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
+  [ "${#1}" -le 3 ] && [ "$1" -le 100 ]
 }
 
 acquire_lock() {
@@ -648,6 +656,123 @@ read_screen_state() {
   printf '%s\n' "$ss_dump_state"
 }
 
+# Battery/power state: Linux power_supply sysfs is the primary source (a couple
+# of tiny file reads, no process spawn); dumpsys battery is only a fallback for
+# the rare device whose sysfs layout is unreadable/non-standard. This function
+# sets battery_level (0..100 or empty) and battery_power (charging|battery or
+# empty for unknown) and never calls dumpsys when sysfs gives usable data.
+read_battery_state() {
+  battery_level=""
+  battery_power=""
+  bb_root="${NB_POWER_SUPPLY_DIR:-/sys/class/power_supply}"
+  bb_battery_dir=""
+  bb_fallback_dir=""
+  for bb_candidate in "$bb_root"/*; do
+    [ -d "$bb_candidate" ] || continue
+    if [ "${bb_candidate##*/}" = battery ] &&
+      { [ -r "$bb_candidate/capacity" ] || [ -r "$bb_candidate/status" ]; }; then
+      bb_battery_dir="$bb_candidate"
+      break
+    fi
+    if [ -z "$bb_fallback_dir" ] && [ -r "$bb_candidate/capacity" ] && [ -r "$bb_candidate/status" ]; then
+      bb_fallback_dir="$bb_candidate"
+    fi
+  done
+  [ -n "$bb_battery_dir" ] || bb_battery_dir="$bb_fallback_dir"
+
+  bb_capacity=""
+  bb_status=""
+  if [ -n "$bb_battery_dir" ]; then
+    if [ -r "$bb_battery_dir/capacity" ]; then
+      IFS= read -r bb_capacity < "$bb_battery_dir/capacity" || true
+    fi
+    if [ -r "$bb_battery_dir/status" ]; then
+      IFS= read -r bb_status < "$bb_battery_dir/status" || true
+    fi
+  fi
+  case "$bb_capacity" in 0|100|[1-9]|[1-9][0-9]) battery_level="$bb_capacity" ;; esac
+
+  bb_status_state=""
+  case "$bb_status" in
+    Charging|Full|"Not charging") bb_status_state=charging ;;
+    Discharging) bb_status_state=battery ;;
+  esac
+  bb_charger_seen=0
+  bb_external=0
+  for bb_candidate in "$bb_root"/*; do
+    [ -d "$bb_candidate" ] || continue
+    [ "$bb_candidate" = "$bb_battery_dir" ] && continue
+    [ -r "$bb_candidate/online" ] || continue
+    bb_online=""
+    IFS= read -r bb_online < "$bb_candidate/online" || true
+    case "$bb_online" in
+      0|1)
+        bb_charger_seen=1
+        [ "$bb_online" = 1 ] && bb_external=1
+        ;;
+    esac
+  done
+  if [ "$bb_external" = 1 ]; then
+    battery_power=charging
+  elif [ -n "$bb_status_state" ]; then
+    battery_power="$bb_status_state"
+  elif [ "$bb_charger_seen" = 1 ]; then
+    battery_power=battery
+  fi
+  return 0
+}
+
+read_battery_state_fallback() {
+  command -v dumpsys >/dev/null 2>&1 || return 0
+  bb_dump="$(dumpsys_read battery)"
+  [ -n "$bb_dump" ] || return 0
+  bb_powered_seen=0
+  bb_powered=0
+  bb_status_state=""
+  while IFS= read -r bb_line || [ -n "$bb_line" ]; do
+    bb_trim="${bb_line#"${bb_line%%[![:space:]]*}"}"
+    case "$bb_trim" in
+      level:*)
+        bb_val="${bb_trim#level:}"
+        bb_val="${bb_val#"${bb_val%%[![:space:]]*}"}"
+        bb_val="${bb_val%"${bb_val##*[![:space:]]}"}"
+        case "$bb_val" in 0|100|[1-9]|[1-9][0-9]) battery_level="$bb_val" ;; esac
+        ;;
+      status:*)
+        bb_val="${bb_trim#status:}"
+        bb_val="${bb_val#"${bb_val%%[![:space:]]*}"}"
+        case "$bb_val" in
+          2|4|5) bb_status_state=charging ;;
+          3) bb_status_state=battery ;;
+        esac
+        ;;
+      "AC powered:"*|"USB powered:"*|"Wireless powered:"*)
+        bb_val="${bb_trim#*:}"
+        bb_val="${bb_val#"${bb_val%%[![:space:]]*}"}"
+        bb_val="${bb_val%"${bb_val##*[![:space:]]}"}"
+        bb_powered_seen=1
+        case "$bb_val" in true|TRUE|True) bb_powered=1 ;; esac
+        ;;
+    esac
+  done <<EOF
+$bb_dump
+EOF
+  if [ "$bb_powered" = 1 ]; then
+    battery_power=charging
+  elif [ -n "$bb_status_state" ]; then
+    battery_power="$bb_status_state"
+  elif [ "$bb_powered_seen" = 1 ]; then
+    battery_power=battery
+  fi
+}
+
+read_battery_state_complete() {
+  read_battery_state
+  if [ -z "$battery_level" ] && [ -z "$battery_power" ]; then
+    read_battery_state_fallback
+  fi
+}
+
 screen_boot_id() {
   ss_boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
   [ -n "$ss_boot" ] || ss_boot="unknown"
@@ -657,6 +782,7 @@ screen_boot_id() {
 # Poll gap beyond this resets screen timers: screen time only accumulates while
 # a rule that needs it is actively being evaluated (e.g. inside its time window).
 SCREEN_POLL_MAX_GAP=90
+BATTERY_POLL_MAX_GAP=90
 PEER_POLL_MAX_GAP=90
 
 next_eval_cycle() {
@@ -934,6 +1060,36 @@ update_rule_range_state() {
 }
 
 
+battery_condition_matches() {
+  case "$1" in
+    battery\<=*) [ -n "$battery_now_level" ] && [ "$battery_now_level" -le "${1#battery<=}" ] ;;
+    battery\>=*) [ -n "$battery_now_level" ] && [ "$battery_now_level" -ge "${1#battery>=}" ] ;;
+    power:charging) [ "$battery_now_power" = charging ] ;;
+    power:battery) [ "$battery_now_power" = battery ] ;;
+    *) return 1 ;;
+  esac
+}
+
+battery_condition_entered() {
+  case "$1" in
+    battery\<=*)
+      bce_threshold="${1#battery<=}"
+      [ -n "$battery_prev_level" ] && [ -n "$battery_now_level" ] &&
+        [ "$battery_prev_level" -gt "$bce_threshold" ] && [ "$battery_now_level" -le "$bce_threshold" ]
+      ;;
+    battery\>=*)
+      bce_threshold="${1#battery>=}"
+      [ -n "$battery_prev_level" ] && [ -n "$battery_now_level" ] &&
+        [ "$battery_prev_level" -lt "$bce_threshold" ] && [ "$battery_now_level" -ge "$bce_threshold" ]
+      ;;
+    power:charging|power:battery)
+      [ -n "$battery_prev_power" ] && [ -n "$battery_now_power" ] &&
+        [ "$battery_prev_power" != "${1#power:}" ] && [ "$battery_now_power" = "${1#power:}" ]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 # `all` requires every condition to match the current evaluation and time
 # conditions to resolve to the same planned minute; `any` evaluates each due
 # planned minute or peer event independently. Notify actions never conflict
@@ -971,6 +1127,78 @@ ensure_screen_queried() {
   [ "$screen_query_done" = 1 ] && return 0
   screen_query_done=1
   update_screen_snapshot
+}
+
+ensure_battery_queried() {
+  [ "$battery_query_done" = 1 ] && return 0
+  battery_query_done=1
+  battery_now_epoch="$(date '+%s')"
+  battery_boot_id="$(screen_boot_id)"
+  read_battery_state_complete
+  battery_now_level="$battery_level"
+  battery_now_power="$battery_power"
+
+  battery_file="$NB_RUN_DIR/automation.battery"
+  battery_saved_boot=""
+  battery_saved_level=""
+  battery_saved_power=""
+  battery_saved_checked=""
+  battery_saved_cycle=""
+  if [ -f "$battery_file" ]; then
+    while IFS='=' read -r battery_key battery_val; do
+      case "$battery_key" in
+        boot_id) battery_saved_boot="$battery_val" ;;
+        level) battery_saved_level="$battery_val" ;;
+        power) battery_saved_power="$battery_val" ;;
+        checked) battery_saved_checked="$battery_val" ;;
+        cycle) battery_saved_cycle="$battery_val" ;;
+      esac
+    done < "$battery_file"
+  fi
+  case "$battery_saved_level" in
+    ''|*[!0-9]*) battery_saved_level="" ;;
+    *) [ "$battery_saved_level" -le 100 ] || battery_saved_level="" ;;
+  esac
+  case "$battery_saved_power" in charging|battery) ;; *) battery_saved_power="" ;; esac
+
+  battery_saved_ok=1
+  [ "$battery_saved_boot" = "$battery_boot_id" ] || battery_saved_ok=0
+  case "$battery_saved_checked" in ''|*[!0-9]*) battery_saved_ok=0 ;; esac
+  case "$battery_saved_cycle" in ''|*[!0-9]*) battery_saved_ok=0 ;; esac
+  battery_gap=0
+  if [ "$battery_saved_ok" = 1 ]; then
+    [ "$battery_saved_cycle" = "$((eval_cycle - 1))" ] || battery_gap=1
+    battery_since_check=$((battery_now_epoch - battery_saved_checked))
+    if [ "$battery_since_check" -lt 0 ] || [ "$battery_since_check" -gt "$BATTERY_POLL_MAX_GAP" ]; then
+      battery_gap=1
+    fi
+  fi
+
+  battery_prev_level=""
+  battery_prev_power=""
+  if [ "$battery_saved_ok" = 1 ] && [ "$battery_gap" = 0 ]; then
+    battery_prev_level="$battery_saved_level"
+    battery_prev_power="$battery_saved_power"
+  fi
+
+  battery_write_level="$battery_now_level"
+  battery_write_power="$battery_now_power"
+  if [ -z "$battery_write_level" ] && [ "$battery_saved_ok" = 1 ] && [ "$battery_gap" = 0 ]; then
+    battery_write_level="$battery_saved_level"
+  fi
+  if [ -z "$battery_write_power" ] && [ "$battery_saved_ok" = 1 ] && [ "$battery_gap" = 0 ]; then
+    battery_write_power="$battery_saved_power"
+  fi
+  if [ -n "$battery_write_level" ] || [ -n "$battery_write_power" ]; then
+    battery_tmp="$battery_file.$$"
+    {
+      printf 'boot_id=%s\nlevel=%s\npower=%s\nchecked=%s\ncycle=%s\n' \
+        "$battery_boot_id" "${battery_write_level:-unknown}" "${battery_write_power:-unknown}" "$battery_now_epoch" "$eval_cycle"
+    } > "$battery_tmp" && {
+      chmod 0600 "$battery_tmp" 2>/dev/null || true
+      mv -f "$battery_tmp" "$battery_file" 2>/dev/null || true
+    }
+  fi
 }
 
 ensure_peer_queried() {
@@ -1047,9 +1275,14 @@ evaluate_rules() {
   now_hhmm="$(date '+%H:%M')"
   event_occurrence="$(date '+%Y-%m-%dT%H:%M')"
   screen_query_done=0
+  battery_query_done=0
   peer_query_done=0
   screen_now_state=""
   screen_now_epoch=0
+  battery_now_level=""
+  battery_now_power=""
+  battery_prev_level=""
+  battery_prev_power=""
   while IFS="$(printf '\t')" read -r parsed_id parsed_name parsed_action parsed_enabled parsed_mode parsed_conditions parsed_notify; do
     [ "$parsed_enabled" = 1 ] || continue
     max_screen_duration=0
@@ -1077,15 +1310,21 @@ evaluate_rules() {
     matched_event=0
     range_any_entry=0
     has_screen=0
+    has_battery=0
     has_peer=0
     has_duration_screen=0
     screen_condition_count=0
+    battery_condition_count=0
     # Pass 1: time conditions (cheapest, local only).
     for parsed_condition in $(printf '%s' "$parsed_conditions" | tr ',' ' '); do
       condition_count=$((condition_count + 1))
       case "$parsed_condition" in
         screen-on|screen-off) has_screen=1; screen_condition_count=$((screen_condition_count + 1)) ;;
         screen-on:*|screen-off:*) has_screen=1; has_duration_screen=1; screen_condition_count=$((screen_condition_count + 1)) ;;
+        battery\<=*|battery\>=*|power:charging|power:battery)
+          has_battery=1
+          battery_condition_count=$((battery_condition_count + 1))
+          ;;
         peer-online:*|peer-offline:*|peer-type:*) has_peer=1 ;;
         range:*)
           time_total=$((time_total + 1))
@@ -1118,7 +1357,7 @@ evaluate_rules() {
       if [ "$time_total" -gt 0 ] && [ "$time_matched" -lt "$time_total" ]; then
         continue
       fi
-      if [ "$has_screen" = 0 ] && [ "$has_peer" = 0 ]; then
+      if [ "$has_screen" = 0 ] && [ "$has_battery" = 0 ] && [ "$has_peer" = 0 ]; then
         if [ -n "$due_occurrences" ]; then
           set -- $due_occurrences
           [ "$#" -eq 1 ] || continue
@@ -1144,16 +1383,16 @@ evaluate_rules() {
         time_fired_now=0
         case " $due_occurrences " in *" $event_occurrence "*) time_fired_now=1 ;; esac
         [ "$range_any_entry" = 1 ] && time_fired_now=1
-        if [ "$time_fired_now" = 1 ] || { [ "$has_screen" = 0 ] && [ "$has_peer" = 0 ]; }; then
+        if [ "$time_fired_now" = 1 ] || { [ "$has_screen" = 0 ] && [ "$has_battery" = 0 ] && [ "$has_peer" = 0 ]; }; then
           continue
         fi
-      elif [ "$has_screen" = 0 ] && [ "$has_peer" = 0 ]; then
+      elif [ "$has_screen" = 0 ] && [ "$has_battery" = 0 ] && [ "$has_peer" = 0 ]; then
         continue
       fi
     fi
 
-    # Pass 2: lower-priority conditions, queried in order screen -> peer.
-    # A lower level is only queried when the previous level allows it.
+    # Pass 2: lower-priority conditions, queried in order screen -> battery
+    # -> peer. A lower level is only queried when the previous level allows it.
     lower_matched=0
     if [ "$has_screen" = 1 ]; then
       ensure_screen_queried
@@ -1194,6 +1433,38 @@ evaluate_rules() {
         [ "$lower_matched" -eq "$screen_condition_count" ] || continue
       elif [ "$lower_matched" -gt 0 ]; then
         # 'any' already satisfied by the higher-priority screen level.
+        evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$event_occurrence"
+        continue
+      fi
+    fi
+    if [ "$has_battery" = 1 ]; then
+      ensure_battery_queried
+      battery_matched=0
+      for parsed_condition in $(printf '%s' "$parsed_conditions" | tr ',' ' '); do
+        case "$parsed_condition" in
+          battery\<=*|battery\>=*|power:charging|power:battery)
+            battery_current_matched=0
+            battery_current_event=0
+            battery_condition_matches "$parsed_condition" && battery_current_matched=1
+            battery_condition_entered "$parsed_condition" && battery_current_event=1
+            if [ "$parsed_mode" = all ] && [ "$condition_count" -gt 1 ]; then
+              if [ "$battery_current_matched" = 1 ]; then
+                battery_matched=$((battery_matched + 1))
+                lower_matched=$((lower_matched + 1))
+                [ "$battery_current_event" = 1 ] && matched_event=1
+              fi
+            elif [ "$battery_current_event" = 1 ] && [ "$battery_current_matched" = 1 ]; then
+              battery_matched=$((battery_matched + 1))
+              lower_matched=$((lower_matched + 1))
+              matched_event=1
+            fi
+            ;;
+        esac
+      done
+      if [ "$parsed_mode" = all ]; then
+        [ "$battery_matched" -eq "$battery_condition_count" ] || continue
+      elif [ "$battery_matched" -gt 0 ]; then
+        # 'any' already satisfied by the higher-priority battery level.
         evaluate_occurrence "$parsed_id" "$parsed_name" "$parsed_action" "$parsed_notify" "$event_occurrence"
         continue
       fi
@@ -1269,7 +1540,7 @@ case "${1:-}" in
     ;;
   *)
     echo "usage: automation.sh {list|save id-or-new name action enabled mode condition... [notify]|delete id|evaluate|log}" >&2
-    echo "  action: connect|disconnect|notify; condition: once|daily|weekdays|weekly schedule, range:HH:MM-HH:MM, peer-online:FQDN, peer-offline:FQDN, peer-type:FQDN:P2P|Relayed, or screen-on|screen-off[:seconds]" >&2
+    echo "  action: connect|disconnect|notify; condition: once|daily|weekdays|weekly schedule, range:HH:MM-HH:MM, battery<=N|battery>=N, power:charging|power:battery, peer-online:FQDN, peer-offline:FQDN, peer-type:FQDN:P2P|Relayed, or screen-on|screen-off[:seconds]" >&2
     exit 2
     ;;
 esac

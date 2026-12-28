@@ -470,6 +470,21 @@ describe("mobile WebUI", () => {
     expect(wrapper.text()).toContain("事件触发");
   });
 
+  it("renders battery and power source conditions from automation rules", async () => {
+    window.ksu.exec = (command, _options, callbackName) => {
+      commands.push(command);
+      const stdout = command.endsWith("automation-list")
+        ? "auto-ab12cd34\tBattery guard\tnotify\t1\tall\tbattery<=20,power:charging\t0"
+        : command.endsWith("automation-log") ? "" : JSON.stringify({ daemonStatus: "Connected", peers: [] });
+      window[callbackName](0, stdout, "");
+    };
+    await mountApp();
+    await openTab("automation");
+    expect(wrapper.text()).toContain("Battery guard");
+    expect(wrapper.text()).toContain("电量阈值 ≤ 20% · 供电状态 充电中/外接电源");
+    expect(wrapper.text()).toContain("事件触发");
+  });
+
   it("saves a time range condition that can cross midnight", async () => {
     await mountApp();
     await openTab("automation");
@@ -531,6 +546,39 @@ describe("mobile WebUI", () => {
     form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushPromises();
     expect(commands.some((command) => command.endsWith("webui automation-save '' 'Screen rule' 'notify' '1' 'all' 'screen-off' 'screen-on:30' '0'"))).toBe(true);
+  });
+
+  it("saves battery and power source conditions", async () => {
+    await mountApp();
+    await openTab("automation");
+    await findButton("新建规则").trigger("click");
+    const dialog = document.body.querySelector(".automation-sheet");
+    const form = dialog.querySelector(".automation-form");
+    const nameInput = dialog.querySelector('.automation-form input[aria-label="规则名称"]');
+    nameInput.value = "Battery rule";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await nextTick();
+    const firstSelect = dialog.querySelector(".automation-condition-row select");
+    firstSelect.value = "battery";
+    firstSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await nextTick();
+    expect(dialog.querySelector(".automation-battery-fields")).toBeTruthy();
+    const batteryInput = dialog.querySelector('.automation-form input[aria-label="电量百分比"]');
+    expect(batteryInput.value).toBe("20");
+    batteryInput.value = "15";
+    batteryInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await dialog.querySelector(".automation-add-condition").click();
+    await nextTick();
+    const rows = dialog.querySelectorAll(".automation-condition-row");
+    const secondSelect = rows[1].querySelector("select");
+    secondSelect.value = "power";
+    secondSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await nextTick();
+    expect(rows[1].querySelector(".automation-power-select")).toBeTruthy();
+    expect(dialog.querySelector(".automation-preview").textContent).toContain("电量阈值 ≤ 15% · 供电状态 充电中/外接电源");
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await flushPromises();
+    expect(commands.some((command) => command.endsWith("webui automation-save '' 'Battery rule' 'disconnect' '1' 'all' 'battery<=15' 'power:charging' '0'"))).toBe(true);
   });
 
   it("shows a persistent progress toast while a confirmed action is pending", async () => {
